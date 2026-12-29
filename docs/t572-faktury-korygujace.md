@@ -60,7 +60,10 @@ Funkcje poniżej uruchamia się w edytorze Apps Script (lista funkcji na górze,
 4. `processExistingCorrections` robi to naprawdę: przypisuje jednostki, udostępnia PDF i wysyła emaile. Problemy trafiają do administratora w jednym mailu.
 
 - Wiersze, które mają już jednostkę, są pomijane, więc ponowne uruchomienie nie wysyła maili drugi raz. Nie usuwaj jednostki z przetworzonego wiersza, bo wtedy zostanie on potraktowany jak nowy.
-- Jeśli dziennik kończy się słowem „PRZERWANO" (limit czasu lub maili), uruchom tę samą funkcję ponownie. Dokończy od tego miejsca. Nie sortuj Puli między takimi uruchomieniami.
+- Skrypt sprawdza każdy wiersz bez jednostki, więc przy kilkuset takich wierszach nie zdąży za jednym razem. Jeśli dziennik kończy się słowem „PRZERWANO" (limit czasu lub maili), uruchom tę samą funkcję ponownie. Dokończy od tego miejsca. Podsumowanie do administratora zaczyna się wtedy od „NIEDOKOŃCZONE". Nie sortuj Puli między takimi uruchomieniami.
+- „Faktura korygowana X nie ma przypisanej jednostki" oznacza, że X jest znana, ale nikt nie wybrał jej jednostki. Wybierz ją dla X, a potem uruchom funkcję ponownie.
+- Jeśli jednostki faktury pierwotnej nie ma już w Konfiguracji (np. zakończony obóz), korekta zostaje bez jednostki, a administrator dostaje w podsumowaniu jej nazwę.
+- **Awaryjnie:** jeśli emaile do jednostek („Nowa faktura korygująca: ...") już wyszły, a w Puli brakuje jednostek, nie uruchamiaj ponownie `processExistingCorrections`. Uruchom `previewExistingCorrections` i porównaj listę z wysłanymi emailami. Jeśli się zgadza, uruchom `assignExistingCorrectionsWithoutEmail`: zapisze same jednostki, bez maili i udostępniania. Jeśli na liście jest korekta, o której nikt nie dostał maila, najpierw powiadom te osoby ręcznie, bo skrypt już tego nie zrobi.
 - Korekta innej korekty może wymagać drugiego uruchomienia, bo ta pierwsza musi najpierw dostać jednostkę.
 
 **Sprawdzenie:** w arkuszu menu **KSeF → Diagnostyka** powinno pokazać `ZHR_KSEF_ADMIN_EMAIL: ustawione`.

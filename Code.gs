@@ -77,6 +77,7 @@ function syncInvoicesLocked_() {
 
   var existingIds = getExistingInvoiceIds(pula);
   var unitsById = getUnitsByInvoiceId_(pula);
+  var configuredUnits = getConfiguredUnits_(ss);
   var invoices = fetchAllInvoices(config);
 
   var newRows = [];
@@ -116,7 +117,7 @@ function syncInvoicesLocked_() {
     if (!details) {
       adminProblems.push(describeInvoice_(inv) + ": nie udało się odczytać szczegółów, więc nie wiadomo, czy to korekta. Sprawdź ją ręcznie.");
     } else if (CORRECTION_TYPES.indexOf(details.invoiceType) !== -1) {
-      var resolved = resolveCorrectionUnit_(details.daneFaKorygowanej || [], inv, invoices, unitsById);
+      var resolved = resolveCorrectionUnit_(details.daneFaKorygowanej || [], inv, invoices, unitsById, configuredUnits);
       unitName = resolved.unitName;
       if (unitName) {
         assignedCorrections.push({ unitName: unitName, pdfUrl: pdfDriveUrl, inv: inv, refs: details.daneFaKorygowanej, payment: details.payment });
@@ -204,7 +205,12 @@ function processExistingCorrections() {
   withSyncLock_(function() { runExistingCorrections_(false); });
 }
 
-function runExistingCorrections_(dryRun) {
+// Recovery: writes only the units, for corrections whose people were already emailed.
+function assignExistingCorrectionsWithoutEmail() {
+  withSyncLock_(function() { runExistingCorrections_(false, true); });
+}
+
+function runExistingCorrections_(dryRun, withoutEmail) {
   var startedAt = Date.now();
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var pula = ss.getSheetByName(SHEET_PULA);
@@ -212,6 +218,7 @@ function runExistingCorrections_(dryRun) {
 
   var config = getConfig();
   var unitsById = getUnitsByInvoiceId_(pula);
+  var configuredUnits = getConfiguredUnits_(ss);
   var lastRow = pula.getLastRow();
   var rows = pula.getRange(1, 1, lastRow, HEADERS.length).getValues();
   var invoices = fetchAllInvoices(config);
@@ -220,18 +227,24 @@ function runExistingCorrections_(dryRun) {
 
   // shortcut: continues by row number, sorting Pula between two partial runs can skip rows; run again from the start then
   var props = PropertiesService.getScriptProperties();
-  var resumeKey = PROP_EXISTING_CORRECTIONS_ROW + (dryRun ? "_PREVIEW" : "");
+  var resumeKey = PROP_EXISTING_CORRECTIONS_ROW + (dryRun ? "_PREVIEW" : withoutEmail ? "_NO_EMAIL" : "");
   var row = Number(props.getProperty(resumeKey)) || 2;
   if (row > lastRow) row = 2;
 
   var done = [];
   var problems = [];
   var stopReason = "";
-  Logger.log((dryRun ? "PODGLĄD, nic nie zmieniam i nie wysyłam. " : "") + "Sprawdzam wiersze " + row + "-" + lastRow + ".");
+  Logger.log((dryRun ? "PODGLĄD, nic nie zmieniam i nie wysyłam. " : withoutEmail ? "BEZ MAILI, zapisuję tylko jednostki. " : "") + "Sprawdzam wiersze " + row + "-" + lastRow + ".");
 
   for (; row <= lastRow; row++) {
     var id = rows[row - 1][COL.INVOICE_ID - 1];
-    if (!id || unitsById[id]) continue;
+    if (!id) continue;
+    if (unitsById[id]) {
+      if (!rows[row - 1][COL.WYDARZENIE - 1]) {
+        Logger.log("Wiersz " + row + ": duplikat faktury, która ma już jednostkę " + unitsById[id] + ". Pominięto.");
+      }
+      continue;
+    }
     if (Date.now() - startedAt > SYNC_TIME_BUDGET_MS) { stopReason = "limit czasu"; break; }
 
     var inv = invoicesById[id] || {
@@ -258,7 +271,7 @@ function runExistingCorrections_(dryRun) {
     label += ", " + describeCorrectionAmount_(inv);
     try {
       var refs = details.daneFaKorygowanej || [];
-      var resolved = resolveCorrectionUnit_(refs, inv, invoices, unitsById);
+      var resolved = resolveCorrectionUnit_(refs, inv, invoices, unitsById, configuredUnits);
       if (!resolved.unitName) {
         problems.push(label + ". " + resolved.problem);
         continue;
@@ -266,7 +279,7 @@ function runExistingCorrections_(dryRun) {
 
       var emails = getEmailsForUnit(resolved.unitName, getOrCreateUprawnieniaSheet(ss));
       // a row with a unit is never retried, so do not assign what cannot be emailed today
-      if (!dryRun && MailApp.getRemainingDailyQuota() <= emails.length) {
+      if (!dryRun && !withoutEmail && MailApp.getRemainingDailyQuota() <= emails.length) {
         stopReason = "dzienny limit emaili, dokończ po 24 godzinach";
         break;
       }
@@ -280,11 +293,18 @@ function runExistingCorrections_(dryRun) {
         }
         unitCell.setValue(resolved.unitName);
         SpreadsheetApp.flush();
+        // the unit marks the row as done, so never email before it is really in the sheet
+        var saved = pula.getRange(row, COL.WYDARZENIE).getValue();
+        if (saved !== resolved.unitName) {
+          problems.push(label + ": jednostka nie zapisała się w Puli (jest „" + saved + "”, powinno być „" +
+                        resolved.unitName + "”). Nikt nie dostał emaila. Sprawdź tę komórkę, np. czy nie jest scalona.");
+          continue;
+        }
       }
       unitsById[id] = resolved.unitName;
-      done.push(label + " -> " + resolved.unitName + ", email do: " + (emails.join(", ") || "BRAK ADRESÓW"));
+      done.push(label + " -> " + resolved.unitName + (withoutEmail ? ", bez emaila do: " : ", email do: ") + (emails.join(", ") || "BRAK ADRESÓW"));
 
-      if (!dryRun) {
+      if (!dryRun && !withoutEmail) {
         var pdfCell = pula.getRange(row, COL.PDF);
         var richText = pdfCell.getRichTextValue();
         problems = problems.concat(notifyAboutCorrection_({
@@ -300,15 +320,20 @@ function runExistingCorrections_(dryRun) {
     }
   }
 
-  if (stopReason) props.setProperty(resumeKey, String(row));
-  else props.deleteProperty(resumeKey);
+  if (stopReason) {
+    props.setProperty(resumeKey, String(row));
+    problems.unshift("NIEDOKOŃCZONE: przerwano na wierszu " + row + " z " + lastRow + " (" + stopReason +
+                     "). Uruchom tę samą funkcję ponownie, dokończy od tego miejsca.");
+  } else {
+    props.deleteProperty(resumeKey);
+  }
 
   Logger.log((dryRun ? "Do przypisania: " : "Przypisano: ") + done.length + "\n" + done.join("\n"));
   Logger.log("Do ręcznego sprawdzenia: " + problems.length + "\n" + problems.join("\n"));
-  Logger.log(stopReason ? "PRZERWANO na wierszu " + row + " z " + lastRow + ": " + stopReason + ". Uruchom funkcję ponownie, dokończy od tego miejsca."
+  Logger.log(stopReason ? "PRZERWANO na wierszu " + row + " z " + lastRow + ". Uruchom funkcję ponownie."
                         : "Koniec, sprawdzono wszystkie wiersze.");
 
-  if (!dryRun && problems.length > 0) notifyAdmin_(problems);
+  if (!dryRun && !withoutEmail && problems.length > 0) notifyAdmin_(problems);
 }
 
 // Sends one email, only to the admin address.
@@ -614,6 +639,16 @@ function getUnitsByInvoiceId_(sheet) {
   return units;
 }
 
+// Units allowed by the dropdown in Pula; null when there is no Konfiguracja sheet and so no dropdown.
+function getConfiguredUnits_(ss) {
+  var sheet = ss.getSheetByName(SHEET_CONFIG);
+  if (!sheet) return null;
+  var units = {};
+  if (sheet.getLastRow() <= 1) return units;
+  sheet.getRange(2, 1, sheet.getLastRow() - 1, 1).getValues().forEach(function(row) { units[row[0]] = true; });
+  return units;
+}
+
 function updateDropdowns(pula) {
   var lastRow = pula.getLastRow();
   if (lastRow <= 1) return;
@@ -701,25 +736,29 @@ function findOriginalInvoice_(ref, correction, invoices) {
   return null;
 }
 
-function resolveCorrectionUnit_(refs, correction, invoices, unitsById) {
+function resolveCorrectionUnit_(refs, correction, invoices, unitsById, configuredUnits) {
   if (refs.length === 0) {
     return { unitName: "", problem: "Korekta nie wskazuje faktury korygowanej. Przypisz jednostkę ręcznie." };
   }
   var unitName = "";
   for (var i = 0; i < refs.length; i++) {
     var original = findOriginalInvoice_(refs[i], correction, invoices);
-    var unit = original ? unitsById[original.id] : "";
+    var number = refs[i].numer || refs[i].nrKsef;
+    if (!original) {
+      return { unitName: "", problem: "Nie znaleziono faktury korygowanej " + number + ". Przypisz jednostkę ręcznie." };
+    }
+    var unit = unitsById[original.id];
     if (!unit) {
-      return {
-        unitName: "",
-        problem: "Nie znaleziono w Puli faktury korygowanej " + (refs[i].numer || refs[i].nrKsef) +
-                 " z przypisaną jednostką. Przypisz jednostkę ręcznie."
-      };
+      return { unitName: "", problem: "Faktura korygowana " + number + " nie ma przypisanej jednostki. Przypisz jednostkę obu fakturom." };
     }
     if (unitName && unit !== unitName) {
       return { unitName: "", problem: "Korekta dotyczy faktur z różnych jednostek. Przypisz jednostkę ręcznie." };
     }
     unitName = unit;
+  }
+  // the dropdown in Pula rejects units that are no longer in Konfiguracja, e.g. archived camps
+  if (configuredUnits && !configuredUnits[unitName]) {
+    return { unitName: "", problem: "Jednostki „" + unitName + "” z faktury korygowanej nie ma już w Konfiguracji. Przypisz inną ręcznie." };
   }
   return { unitName: unitName, problem: "" };
 }

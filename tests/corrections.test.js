@@ -25,7 +25,13 @@ const pulaRow = (inv, unit) =>
 const parsed = (overrides) => ({ ...PARSED_KOR, ...overrides });
 const ref = (inv, overrides) => ({ numer: inv.invoiceNumber, dataWystawienia: inv.issueDate, nrKsef: inv.ksefNumber, ...overrides });
 
-function fakeSheet(name, rows) {
+function fakeSheet(name, rows, options = {}) {
+  // like the real dropdown: unit cells reject values that are not in Konfiguracja
+  const check = (row, col, value) => {
+    if (options.konfiguracja && col === 8 && value && !options.konfiguracja.includes(value)) {
+      throw new Error("Dane wprowadzone w komórce H" + row + " naruszają reguły sprawdzania poprawności danych");
+    }
+  };
   const chain = (target) => new Proxy(target, { get: (t, k) => (k in t ? t[k] : () => chain(t)) });
   return chain({
     rows,
@@ -36,8 +42,10 @@ function fakeSheet(name, rows) {
       getRow: () => row, getColumn: () => col, getNumRows: () => numRows, getNumColumns: () => numCols,
       getValue: () => rows[row - 1][col - 1],
       getValues: () => rows.slice(row - 1, row - 1 + numRows).map((r) => r.slice(col - 1, col - 1 + numCols)),
-      setValue: (value) => { rows[row - 1][col - 1] = value; },
+      clearDataValidations: () => { throw new Error("the script must not touch the dropdown rules"); },
+      setValue: (value) => { check(row, col, value); if (!options.ignoreWrites) rows[row - 1][col - 1] = value; },
       setValues: (values) => values.forEach((v, i) => {
+        v.forEach((cell, j) => check(row + i, col + j, cell));
         const target = (rows[row - 1 + i] ||= []);
         v.forEach((cell, j) => { target[col - 1 + j] = cell; });
       }),
@@ -52,6 +60,7 @@ function setup(opts = {}) {
     pula: [pulaRow(ORIGINAL, "Obóz Alfa")],
     details: { kor: parsed() },
     uprawnienia: [["Obóz Alfa", "a@example.com"], ["Obóz Alfa", "b@example.com"], ["Obóz Beta", "c@example.com"]],
+    konfiguracja: ["Obóz Alfa", "Obóz Beta"],
     adminEmail: "admin@example.com",
     pdfStatus: 200,
     viewers: [],
@@ -60,7 +69,8 @@ function setup(opts = {}) {
   };
   const calls = { shares: [], mails: [], urls: [], logs: [] };
   const sheets = {
-    Pula: fakeSheet("Pula", [HEADER, ...o.pula]),
+    Pula: fakeSheet("Pula", [HEADER, ...o.pula], o),
+    ...(o.konfiguracja && { Konfiguracja: fakeSheet("Konfiguracja", [["Wydarzenie / Jednostka"], ...o.konfiguracja.map((u) => [u])]) }),
     Uprawnienia: fakeSheet("Uprawnienia", [["Jednostka", "Email"], ...o.uprawnienia])
   };
   const props = {
@@ -70,6 +80,7 @@ function setup(opts = {}) {
     getResponseCode: () => code, getContentText: () => JSON.stringify(body),
     getBlob: () => ({ setName: (n) => ({ name: n }) })
   });
+  const rule = { requireValueInRange: () => rule, setAllowInvalid: () => rule, build: () => ({}) };
   const richText = { setText: () => richText, setLinkUrl: () => richText, build: () => ({}) };
   const lock = { held: Boolean(o.lockHeld) };
   let now = 0;
@@ -89,6 +100,7 @@ function setup(opts = {}) {
     SpreadsheetApp: {
       getActiveSpreadsheet: () => ({ getSheetByName: (n) => sheets[n] || null, toast() {} }),
       flush() {},
+      newDataValidation: () => rule,
       newRichTextValue: () => richText
     },
     DriveApp: {
@@ -445,12 +457,13 @@ test("process stops before assigning when the mail quota is too low, then contin
   const env = existing({ mailQuota: 2 });
   env.context.processExistingCorrections();
   assert.equal(unitOf(env, "kor"), "");
-  assert.equal(env.calls.mails.length, 0);
+  assert.equal(userMails(env).length, 0);
+  assert.match(adminMails(env)[0].body, /NIEDOKOŃCZONE.*limit emaili/);
   assert.match(logs(env), /PRZERWANO na wierszu 2/);
   env.options.mailQuota = 100;
   env.context.processExistingCorrections();
   assert.equal(unitOf(env, "kor"), "Obóz Alfa");
-  assert.equal(env.calls.mails.length, 2);
+  assert.equal(userMails(env).length, 2);
 });
 
 test("out of time: the next run continues where the last one stopped", () => {
@@ -483,4 +496,88 @@ test("sendTestEmail sends one email, only to the admin", () => {
   assert.match(env.calls.mails[0].body, /TEST/);
   assert.equal(env.calls.shares.length + env.calls.urls.length, 0);
   assert.throws(() => setup({ adminEmail: null }).context.sendTestEmail(), /ZHR_KSEF_ADMIN_EMAIL/);
+});
+
+test("a unit write that Sheets silently ignores: nobody is emailed, admin told", () => {
+  const env = existing({ ignoreWrites: true });
+  env.context.processExistingCorrections();
+  assert.equal(unitOf(env, "kor"), "");
+  assert.equal(userMails(env).length + env.calls.shares.length, 0);
+  assert.equal(adminMails(env).length, 1);
+  assert.match(adminMails(env)[0].body, /jednostka nie zapisała się/);
+});
+
+test("a blank duplicate row of an assigned invoice is named in the log", () => {
+  const env = existing({ pula: [pulaRow(CORRECTION, ""), pulaRow(CORRECTION, ""), pulaRow(ORIGINAL, "Obóz Alfa")] });
+  env.context.processExistingCorrections();
+  assert.equal(userMails(env).length, 2);
+  assert.match(logs(env), /Wiersz 3.*duplikat/);
+});
+
+test("recovery writes only the units: no email to anyone, no share", () => {
+  const missing = { ...CORRECTION, id: "kor2", invoiceNumber: "KOR/8/2026" };
+  const env = existing({
+    invoices: [CORRECTION, missing, ORIGINAL],
+    pula: [pulaRow(CORRECTION, ""), pulaRow(missing, ""), pulaRow(ORIGINAL, "Obóz Alfa")],
+    details: { kor: parsed(), kor2: parsed({ daneFaKorygowanej: [] }) },
+    mailQuota: 0
+  });
+  env.context.assignExistingCorrectionsWithoutEmail();
+  assert.equal(unitOf(env, "kor"), "Obóz Alfa");
+  assert.equal(unitOf(env, "kor2"), "");
+  assert.equal(env.calls.mails.length + env.calls.shares.length, 0);
+  assert.match(logs(env), /BEZ MAILI/);
+  assert.match(logs(env), /KOR\/8\/2026/);
+  env.options.mailQuota = 100;
+  env.context.processExistingCorrections();
+  assert.equal(userMails(env).length, 0, "a later real run does not email the recovered row");
+});
+
+// --- cases from the first production run (anonymised) ---
+
+const ARCHIVED = "Obóz 2025 Archiwalny";
+
+for (const [name, run, pula] of [
+  ["sync", "syncInvoices", [pulaRow(ORIGINAL, ARCHIVED)]],
+  ["process", "processExistingCorrections", [pulaRow(CORRECTION, ""), pulaRow(ORIGINAL, ARCHIVED)]],
+  ["recovery", "assignExistingCorrectionsWithoutEmail", [pulaRow(CORRECTION, ""), pulaRow(ORIGINAL, ARCHIVED)]]
+]) {
+  test(name + ": original's unit is no longer in Konfiguracja, so the row stays unassigned and the unit is named", () => {
+    const env = setup({ pula });
+    env.context[run]();
+    assert.equal(unitOf(env, "kor"), "");
+    assert.equal(env.calls.shares.length + userMails(env).length, 0);
+    const report = name === "recovery" ? logs(env) : adminMails(env)[0].body;
+    assert.match(report, /KOR\/7\/2026.*Obóz 2025 Archiwalny.*Konfiguracj/);
+  });
+}
+
+test("without a Konfiguracja sheet there is no dropdown, so the unit is copied", () => {
+  const env = setup({ konfiguracja: null });
+  env.sync();
+  assert.equal(unitOf(env, "kor"), "Obóz Alfa");
+});
+
+test("admin can tell a missing original from one without a unit", () => {
+  const blank = existing({ pula: [pulaRow(CORRECTION, ""), pulaRow(ORIGINAL, "")] });
+  blank.context.processExistingCorrections();
+  assert.match(adminMails(blank)[0].body, /FV\/12\/2026 nie ma przypisanej jednostki/);
+  const missing = existing({ invoices: [CORRECTION], pula: [pulaRow(CORRECTION, "")] });
+  missing.context.processExistingCorrections();
+  assert.match(adminMails(missing)[0].body, /Nie znaleziono faktury korygowanej FV\/12\/2026/);
+});
+
+test("interrupted run: the admin is told it is unfinished, the next run reaches the last row", () => {
+  const plain = Array.from({ length: 5 }, (_, i) => ({ ...ORIGINAL, id: "n" + i }));
+  const env = existing({
+    pula: [pulaRow(ORIGINAL, "Obóz Alfa"), ...plain.map((p) => pulaRow(p, "")), pulaRow({ ...CORRECTION, grossAmount: "0.00" }, "")],
+    msPerClockRead: 60 * 1000
+  });
+  env.context.processExistingCorrections();
+  assert.equal(unitOf(env, "kor"), "");
+  assert.equal(adminMails(env).length, 1);
+  assert.match(adminMails(env)[0].body, /przerwano na wierszu 7 z 8.*Uruchom.*ponownie/i);
+  env.context.processExistingCorrections();
+  assert.equal(unitOf(env, "kor"), "Obóz Alfa");
+  assert.equal(userMails(env).length, 2);
 });
