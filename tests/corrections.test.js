@@ -26,10 +26,9 @@ const parsed = (overrides) => ({ ...PARSED_KOR, ...overrides });
 const ref = (inv, overrides) => ({ numer: inv.invoiceNumber, dataWystawienia: inv.issueDate, nrKsef: inv.ksefNumber, ...overrides });
 
 function fakeSheet(name, rows, options = {}) {
-  // options.dropdown = allowed units; every unit cell rejects other values until its validation is cleared
-  const cleared = (options.clearedRows ||= new Set());
+  // like the real dropdown: unit cells reject values that are not in Konfiguracja
   const check = (row, col, value) => {
-    if (options.dropdown && col === 8 && value && !cleared.has(row) && !options.dropdown.includes(value)) {
+    if (options.konfiguracja && col === 8 && value && !options.konfiguracja.includes(value)) {
       throw new Error("Dane wprowadzone w komórce H" + row + " naruszają reguły sprawdzania poprawności danych");
     }
   };
@@ -43,9 +42,7 @@ function fakeSheet(name, rows, options = {}) {
       getRow: () => row, getColumn: () => col, getNumRows: () => numRows, getNumColumns: () => numCols,
       getValue: () => rows[row - 1][col - 1],
       getValues: () => rows.slice(row - 1, row - 1 + numRows).map((r) => r.slice(col - 1, col - 1 + numCols)),
-      clearDataValidations: () => { for (let i = 0; i < numRows; i++) cleared.add(row + i); },
-      getDataValidation: () => (cleared.has(row) ? null : "rule"),
-      setDataValidation: (rule) => { if (rule) for (let i = 0; i < numRows; i++) cleared.delete(row + i); },
+      clearDataValidations: () => { throw new Error("the script must not touch the dropdown rules"); },
       setValue: (value) => { check(row, col, value); if (!options.ignoreWrites) rows[row - 1][col - 1] = value; },
       setValues: (values) => values.forEach((v, i) => {
         v.forEach((cell, j) => check(row + i, col + j, cell));
@@ -63,6 +60,7 @@ function setup(opts = {}) {
     pula: [pulaRow(ORIGINAL, "Obóz Alfa")],
     details: { kor: parsed() },
     uprawnienia: [["Obóz Alfa", "a@example.com"], ["Obóz Alfa", "b@example.com"], ["Obóz Beta", "c@example.com"]],
+    konfiguracja: ["Obóz Alfa", "Obóz Beta"],
     adminEmail: "admin@example.com",
     pdfStatus: 200,
     viewers: [],
@@ -72,6 +70,7 @@ function setup(opts = {}) {
   const calls = { shares: [], mails: [], urls: [], logs: [] };
   const sheets = {
     Pula: fakeSheet("Pula", [HEADER, ...o.pula], o),
+    ...(o.konfiguracja && { Konfiguracja: fakeSheet("Konfiguracja", [["Wydarzenie / Jednostka"], ...o.konfiguracja.map((u) => [u])]) }),
     Uprawnienia: fakeSheet("Uprawnienia", [["Jednostka", "Email"], ...o.uprawnienia])
   };
   const props = {
@@ -81,6 +80,7 @@ function setup(opts = {}) {
     getResponseCode: () => code, getContentText: () => JSON.stringify(body),
     getBlob: () => ({ setName: (n) => ({ name: n }) })
   });
+  const rule = { requireValueInRange: () => rule, setAllowInvalid: () => rule, build: () => ({}) };
   const richText = { setText: () => richText, setLinkUrl: () => richText, build: () => ({}) };
   const lock = { held: Boolean(o.lockHeld) };
   let now = 0;
@@ -100,6 +100,7 @@ function setup(opts = {}) {
     SpreadsheetApp: {
       getActiveSpreadsheet: () => ({ getSheetByName: (n) => sheets[n] || null, toast() {} }),
       flush() {},
+      newDataValidation: () => rule,
       newRichTextValue: () => richText
     },
     DriveApp: {
@@ -534,24 +535,27 @@ test("recovery writes only the units: no email to anyone, no share", () => {
 
 // --- cases from the first production run (anonymised) ---
 
-const ARCHIVED = {
-  pula: [pulaRow(CORRECTION, ""), pulaRow(ORIGINAL, "Obóz 2025 Archiwalny")],
-  dropdown: ["Obóz Alfa", "Obóz Beta"]
-};
+const ARCHIVED = "Obóz 2025 Archiwalny";
 
-test("original's unit was removed from the dropdown: unit still copied, dropdown kept, admin told", () => {
-  const env = existing(ARCHIVED);
-  env.context.processExistingCorrections();
-  assert.equal(unitOf(env, "kor"), "Obóz 2025 Archiwalny");
-  assert.equal(env.options.clearedRows.size, 0, "the dropdown rule is put back");
-  assert.equal(userMails(env).length, 0);
-  assert.match(adminMails(env)[0].body, /nie ma adresów w zakładce Uprawnienia/);
-});
+for (const [name, run, pula] of [
+  ["sync", "syncInvoices", [pulaRow(ORIGINAL, ARCHIVED)]],
+  ["process", "processExistingCorrections", [pulaRow(CORRECTION, ""), pulaRow(ORIGINAL, ARCHIVED)]],
+  ["recovery", "assignExistingCorrectionsWithoutEmail", [pulaRow(CORRECTION, ""), pulaRow(ORIGINAL, ARCHIVED)]]
+]) {
+  test(name + ": original's unit is no longer in Konfiguracja, so the row stays unassigned and the unit is named", () => {
+    const env = setup({ pula });
+    env.context[run]();
+    assert.equal(unitOf(env, "kor"), "");
+    assert.equal(env.calls.shares.length + userMails(env).length, 0);
+    const report = name === "recovery" ? logs(env) : adminMails(env)[0].body;
+    assert.match(report, /KOR\/7\/2026.*Obóz 2025 Archiwalny.*Konfiguracj/);
+  });
+}
 
-test("sync with an archived unit is not blocked by a dropdown on the new row", () => {
-  const env = setup({ pula: [pulaRow(ORIGINAL, "Obóz 2025 Archiwalny")], dropdown: ["Obóz Alfa"] });
+test("without a Konfiguracja sheet there is no dropdown, so the unit is copied", () => {
+  const env = setup({ konfiguracja: null });
   env.sync();
-  assert.equal(unitOf(env, "kor"), "Obóz 2025 Archiwalny");
+  assert.equal(unitOf(env, "kor"), "Obóz Alfa");
 });
 
 test("admin can tell a missing original from one without a unit", () => {

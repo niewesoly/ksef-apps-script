@@ -77,6 +77,7 @@ function syncInvoicesLocked_() {
 
   var existingIds = getExistingInvoiceIds(pula);
   var unitsById = getUnitsByInvoiceId_(pula);
+  var configuredUnits = getConfiguredUnits_(ss);
   var invoices = fetchAllInvoices(config);
 
   var newRows = [];
@@ -116,7 +117,7 @@ function syncInvoicesLocked_() {
     if (!details) {
       adminProblems.push(describeInvoice_(inv) + ": nie udało się odczytać szczegółów, więc nie wiadomo, czy to korekta. Sprawdź ją ręcznie.");
     } else if (CORRECTION_TYPES.indexOf(details.invoiceType) !== -1) {
-      var resolved = resolveCorrectionUnit_(details.daneFaKorygowanej || [], inv, invoices, unitsById);
+      var resolved = resolveCorrectionUnit_(details.daneFaKorygowanej || [], inv, invoices, unitsById, configuredUnits);
       unitName = resolved.unitName;
       if (unitName) {
         assignedCorrections.push({ unitName: unitName, pdfUrl: pdfDriveUrl, inv: inv, refs: details.daneFaKorygowanej, payment: details.payment });
@@ -140,8 +141,6 @@ function syncInvoicesLocked_() {
 
   if (newRows.length > 0) {
     var startRow = pula.getLastRow() + 1;
-    // the original's unit may be gone from the dropdown (archived camp); updateDropdowns restores the rule
-    pula.getRange(startRow, COL.WYDARZENIE, newRows.length, 1).clearDataValidations();
     pula.getRange(startRow, 1, newRows.length, HEADERS.length).setValues(newRows);
 
     SpreadsheetApp.flush();
@@ -219,6 +218,7 @@ function runExistingCorrections_(dryRun, withoutEmail) {
 
   var config = getConfig();
   var unitsById = getUnitsByInvoiceId_(pula);
+  var configuredUnits = getConfiguredUnits_(ss);
   var lastRow = pula.getLastRow();
   var rows = pula.getRange(1, 1, lastRow, HEADERS.length).getValues();
   var invoices = fetchAllInvoices(config);
@@ -271,7 +271,7 @@ function runExistingCorrections_(dryRun, withoutEmail) {
     label += ", " + describeCorrectionAmount_(inv);
     try {
       var refs = details.daneFaKorygowanej || [];
-      var resolved = resolveCorrectionUnit_(refs, inv, invoices, unitsById);
+      var resolved = resolveCorrectionUnit_(refs, inv, invoices, unitsById, configuredUnits);
       if (!resolved.unitName) {
         problems.push(label + ". " + resolved.problem);
         continue;
@@ -291,12 +291,8 @@ function runExistingCorrections_(dryRun, withoutEmail) {
           problems.push(label + ". Wiersz zmienił się w trakcie pracy, pominięto. Uruchom funkcję ponownie.");
           continue;
         }
-        // the original's unit may be gone from the dropdown (archived camp), which would reject the write
-        var dropdownRule = unitCell.getDataValidation();
-        unitCell.clearDataValidations();
         unitCell.setValue(resolved.unitName);
         SpreadsheetApp.flush();
-        unitCell.setDataValidation(dropdownRule);
         // the unit marks the row as done, so never email before it is really in the sheet
         var saved = pula.getRange(row, COL.WYDARZENIE).getValue();
         if (saved !== resolved.unitName) {
@@ -643,6 +639,16 @@ function getUnitsByInvoiceId_(sheet) {
   return units;
 }
 
+// Units allowed by the dropdown in Pula; null when there is no Konfiguracja sheet and so no dropdown.
+function getConfiguredUnits_(ss) {
+  var sheet = ss.getSheetByName(SHEET_CONFIG);
+  if (!sheet) return null;
+  var units = {};
+  if (sheet.getLastRow() <= 1) return units;
+  sheet.getRange(2, 1, sheet.getLastRow() - 1, 1).getValues().forEach(function(row) { units[row[0]] = true; });
+  return units;
+}
+
 function updateDropdowns(pula) {
   var lastRow = pula.getLastRow();
   if (lastRow <= 1) return;
@@ -730,7 +736,7 @@ function findOriginalInvoice_(ref, correction, invoices) {
   return null;
 }
 
-function resolveCorrectionUnit_(refs, correction, invoices, unitsById) {
+function resolveCorrectionUnit_(refs, correction, invoices, unitsById, configuredUnits) {
   if (refs.length === 0) {
     return { unitName: "", problem: "Korekta nie wskazuje faktury korygowanej. Przypisz jednostkę ręcznie." };
   }
@@ -749,6 +755,10 @@ function resolveCorrectionUnit_(refs, correction, invoices, unitsById) {
       return { unitName: "", problem: "Korekta dotyczy faktur z różnych jednostek. Przypisz jednostkę ręcznie." };
     }
     unitName = unit;
+  }
+  // the dropdown in Pula rejects units that are no longer in Konfiguracja, e.g. archived camps
+  if (configuredUnits && !configuredUnits[unitName]) {
+    return { unitName: "", problem: "Jednostki „" + unitName + "” z faktury korygowanej nie ma już w Konfiguracji. Przypisz inną ręcznie." };
   }
   return { unitName: unitName, problem: "" };
 }
