@@ -1,0 +1,112 @@
+{
+  "ksefNumber": "1111111111-20260720-BBBBBB-BB",
+  "header": {
+    "kodSystemowy": "FA (3)",
+    "wersjaSchemy": "1-0E",
+    "wariantFormularza": "3",
+    "dataWytworzeniaFa": "2026-07-20T08:30:00Z",
+    "systemInfo": null
+  },
+  "invoiceNumber": "KOR/7/2026",
+  "invoiceType": "KOR",
+  "invoiceTypeLabel": "Faktura korygująca",
+  "issueDate": "2026-07-20",
+  "saleDate": null,
+  "currency": "PLN",
+  "placeOfIssue": null,
+  "seller": {
+    "prefiksPodatnika": null,
+    "nrEORI": null,
+    "nip": "1111111111",
+    "kodUE": null,
+    "nrVatUE": null,
+    "brakID": null,
+    "nazwa": "Ośrodek Testowy",
+    "adres": null,
+    "adresKoresp": null,
+    "daneKontaktowe": [],
+    "daneRejestrowe": null,
+    "nrKlienta": null,
+    "idNabywcy": null,
+    "jst": false,
+    "gv": false,
+    "statusInfoPodatnika": null,
+    "rolaPodmiotu3": null,
+    "udzialPodmiotu3": null
+  },
+  "buyer": {
+    "prefiksPodatnika": null,
+    "nrEORI": null,
+    "nip": "2222222222",
+    "kodUE": null,
+    "nrVatUE": null,
+    "brakID": null,
+    "nazwa": "Nabywca Testowy",
+    "adres": null,
+    "adresKoresp": null,
+    "daneKontaktowe": [],
+    "daneRejestrowe": null,
+    "nrKlienta": null,
+    "idNabywcy": null,
+    "jst": false,
+    "gv": false,
+    "statusInfoPodatnika": null,
+    "rolaPodmiotu3": null,
+    "udzialPodmiotu3": null
+  },
+  "odbiorcy": [],
+  "lineItems": [
+    {
+      "lp": 1,
+      "nrWierszaFa": "1",
+      "nazwa": "Pobyt",
+      "cenaJednNetto": null,
+      "cenaJednBrutto": null,
+      "ilosc": null,
+      "miara": null,
+      "rabat": null,
+      "stawkaPodatku": "23",
+      "wartoscNetto": 97.97,
+      "wartoscBrutto": 120.5,
+      "gtin": null,
+      "pkwiU": null,
+      "cn": null,
+      "gtu": null,
+      "p12Zal15": false,
+      "stanPrzed": false,
+      "p6a": null,
+      "wz": null
+    }
+  ],
+  "bruttoMode": false,
+  "totalGross": 120.5,
+  "taxSummary": [
+    {
+      "lp": 1,
+      "label": "23% lub 22%",
+      "kwotaNetto": 97.97,
+      "kwotaPodatku": 22.53,
+      "kwotaBrutto": 120.5,
+      "kwotaPodatkuPLN": null
+    }
+  ],
+  "additionalInfo": [],
+  "payment": null,
+  "registries": [],
+  "daneFaKorygowanej": [
+    {
+      "numer": "FV/12/2026",
+      "dataWystawienia": "2026-07-01",
+      "nrKsef": "1111111111-20260701-AAAAAA-AA"
+    }
+  ],
+  "correctionReason": "Zwiększenie liczby uczestników",
+  "okresFaKorygowanej": null,
+  "adnotacje": null,
+  "tp": false,
+  "rozliczenie": null,
+  "warunkiTransakcji": null,
+  "stopka": null,
+  "fakturaZaliczkowa": [],
+  "okresFa": null
+}
