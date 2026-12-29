@@ -36,6 +36,7 @@ function fakeSheet(name, rows) {
       getRow: () => row, getColumn: () => col, getNumRows: () => numRows, getNumColumns: () => numCols,
       getValue: () => rows[row - 1][col - 1],
       getValues: () => rows.slice(row - 1, row - 1 + numRows).map((r) => r.slice(col - 1, col - 1 + numCols)),
+      setValue: (value) => { rows[row - 1][col - 1] = value; },
       setValues: (values) => values.forEach((v, i) => {
         const target = (rows[row - 1 + i] ||= []);
         v.forEach((cell, j) => { target[col - 1 + j] = cell; });
@@ -57,7 +58,7 @@ function setup(opts = {}) {
     mailQuota: 100,
     ...opts
   };
-  const calls = { shares: [], mails: [], urls: [] };
+  const calls = { shares: [], mails: [], urls: [], logs: [] };
   const sheets = {
     Pula: fakeSheet("Pula", [HEADER, ...o.pula]),
     Uprawnienia: fakeSheet("Uprawnienia", [["Jednostka", "Email"], ...o.uprawnienia])
@@ -78,9 +79,13 @@ function setup(opts = {}) {
       tryLock: () => (lock.held ? false : (lock.held = true)),
       releaseLock: () => { lock.held = false; }
     }) },
-    Logger: { log() {} },
+    Logger: { log: (m) => calls.logs.push(m) },
     Utilities: { sleep() {} },
-    PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props[k] || null }) },
+    PropertiesService: { getScriptProperties: () => ({
+      getProperty: (k) => props[k] || null,
+      setProperty: (k, v) => { props[k] = v; },
+      deleteProperty: (k) => { delete props[k]; }
+    }) },
     SpreadsheetApp: {
       getActiveSpreadsheet: () => ({ getSheetByName: (n) => sheets[n] || null, toast() {} }),
       flush() {},
@@ -117,7 +122,7 @@ function setup(opts = {}) {
     } }
   });
   vm.runInContext(SOURCE, context);
-  return { context, calls, lock, pula: sheets.Pula.rows, sync: () => context.syncInvoices() };
+  return { context, calls, lock, options: o, pula: sheets.Pula.rows, sync: () => context.syncInvoices() };
 }
 
 const rowOf = (env, id) => env.pula.find((r) => r[8] === id);
@@ -353,4 +358,129 @@ test("manual assignment sends the same Drive call as before", () => {
     email: "a@example.com", fileId: "manual-file", options: { sendNotificationEmail: true, supportsAllDrives: true }
   });
   assert.equal(env.calls.mails.length, 0);
+});
+
+// --- corrections that were in Pula before the deploy ---
+
+const existing = (opts = {}) => setup({ pula: [pulaRow(CORRECTION, ""), pulaRow(ORIGINAL, "Obóz Alfa")], ...opts });
+const logs = (env) => env.calls.logs.join("\n");
+
+test("preview only lists: no sheet change, share or email", () => {
+  const env = existing();
+  const before = JSON.stringify(env.pula);
+  env.context.previewExistingCorrections();
+  assert.equal(JSON.stringify(env.pula), before);
+  assert.equal(env.calls.shares.length + env.calls.mails.length, 0);
+  assert.match(logs(env), /Do przypisania: 1\nWiersz 2: KOR\/7\/2026.*Obóz Alfa, email do: a@example\.com, b@example\.com/);
+  assert.equal(env.lock.held, false);
+});
+
+test("preview with problems does not email the admin", () => {
+  const env = existing({ pula: [pulaRow(CORRECTION, "")] });
+  env.context.previewExistingCorrections();
+  assert.equal(env.calls.mails.length, 0);
+  assert.match(logs(env), /Do ręcznego sprawdzenia: 1/);
+});
+
+test("process: assigns, shares silently and sends the sync's email, once", () => {
+  const viaSync = setup();
+  viaSync.sync();
+  const env = existing();
+  env.context.processExistingCorrections();
+  assert.equal(unitOf(env, "kor"), "Obóz Alfa");
+  assert.deepEqual(env.calls.shares.map((s) => s.options.sendNotificationEmail), [false, false]);
+  const text = (m) => [m.to, m.subject, m.body.replace("manual-file", "kor-file")];
+  assert.deepEqual(env.calls.mails.map(text), viaSync.calls.mails.map(text));
+  env.context.processExistingCorrections();
+  env.sync();
+  assert.equal(env.calls.mails.length, 2, "nobody is emailed again");
+});
+
+test("process leaves assigned rows and ordinary invoices alone", () => {
+  const env = existing({
+    pula: [pulaRow(CORRECTION, "Obóz Beta"), pulaRow(ORIGINAL, "Obóz Alfa"), pulaRow({ ...ORIGINAL, id: "plain" }, "")]
+  });
+  const before = JSON.stringify(env.pula);
+  env.context.processExistingCorrections();
+  assert.equal(JSON.stringify(env.pula), before);
+  assert.equal(env.calls.shares.length + env.calls.mails.length, 0);
+  assert.equal(env.calls.urls.some((u) => u.endsWith("/invoices/kor")), false);
+});
+
+for (const units of [["", "Obóz Alfa"], ["Obóz Alfa", ""], ["", ""]]) {
+  test("duplicated correction rows with units " + JSON.stringify(units) + " are not emailed twice", () => {
+    const env = existing({ pula: [pulaRow(CORRECTION, units[0]), pulaRow(CORRECTION, units[1]), pulaRow(ORIGINAL, "Obóz Alfa")] });
+    env.context.processExistingCorrections();
+    assert.equal(env.calls.mails.length, units.join("") ? 0 : 2);
+  });
+}
+
+test("process: all problems go into one admin email", () => {
+  const second = { ...CORRECTION, id: "kor2", invoiceNumber: "KOR/8/2026" };
+  const env = existing({
+    invoices: [CORRECTION, second],
+    pula: [pulaRow(CORRECTION, ""), pulaRow(second, "")],
+    details: { kor: parsed(), kor2: parsed({ daneFaKorygowanej: [] }) }
+  });
+  env.context.processExistingCorrections();
+  assert.equal(userMails(env).length, 0);
+  assert.equal(adminMails(env).length, 1);
+  assert.match(adminMails(env)[0].body, /KOR\/7\/2026[^]*KOR\/8\/2026/);
+  assert.equal(unitOf(env, "kor"), "");
+});
+
+test("process skips a row that changed while it was running", () => {
+  const env = existing();
+  const real = env.context.fetchInvoiceDetails_;
+  env.context.fetchInvoiceDetails_ = (config, id) => {
+    rowOf(env, "kor")[7] = "Obóz Beta";
+    return real(config, id);
+  };
+  env.context.processExistingCorrections();
+  assert.equal(unitOf(env, "kor"), "Obóz Beta");
+  assert.equal(userMails(env).length + env.calls.shares.length, 0);
+});
+
+test("process stops before assigning when the mail quota is too low, then continues", () => {
+  const env = existing({ mailQuota: 2 });
+  env.context.processExistingCorrections();
+  assert.equal(unitOf(env, "kor"), "");
+  assert.equal(env.calls.mails.length, 0);
+  assert.match(logs(env), /PRZERWANO na wierszu 2/);
+  env.options.mailQuota = 100;
+  env.context.processExistingCorrections();
+  assert.equal(unitOf(env, "kor"), "Obóz Alfa");
+  assert.equal(env.calls.mails.length, 2);
+});
+
+test("out of time: the next run continues where the last one stopped", () => {
+  const plain = ["n1", "n2", "n3"].map((id) => ({ ...ORIGINAL, id }));
+  const env = existing({
+    pula: [...plain.map((p) => pulaRow(p, "")), pulaRow(CORRECTION, ""), pulaRow(ORIGINAL, "Obóz Alfa")],
+    msPerClockRead: 90 * 1000
+  });
+  env.context.previewExistingCorrections(); // keeps its own position
+  env.context.processExistingCorrections();
+  assert.equal(unitOf(env, "kor"), "");
+  env.context.processExistingCorrections();
+  assert.equal(unitOf(env, "kor"), "Obóz Alfa");
+  assert.equal(env.calls.urls.filter((u) => u.endsWith("/invoices/n1")).length, 2, "one preview, one real run");
+});
+
+for (const fn of ["previewExistingCorrections", "processExistingCorrections"]) {
+  test(fn + " does nothing while a sync is running", () => {
+    const env = existing({ lockHeld: true });
+    env.context[fn]();
+    assert.equal(env.calls.urls.length + env.calls.mails.length, 0);
+    assert.match(logs(env), /już trwa/);
+  });
+}
+
+test("sendTestEmail sends one email, only to the admin", () => {
+  const env = setup();
+  env.context.sendTestEmail();
+  assert.deepEqual(env.calls.mails.map((m) => m.to), ["admin@example.com"]);
+  assert.match(env.calls.mails[0].body, /TEST/);
+  assert.equal(env.calls.shares.length + env.calls.urls.length, 0);
+  assert.throws(() => setup({ adminEmail: null }).context.sendTestEmail(), /ZHR_KSEF_ADMIN_EMAIL/);
 });

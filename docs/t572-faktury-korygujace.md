@@ -19,7 +19,7 @@
 
 **Ważne:**
 
-- Działa to tylko dla korekt pobranych po wdrożeniu. Korekty, które już są w Puli bez jednostki, trzeba przypisać ręcznie. Wtedy przychodzi zwykłe powiadomienie z Dysku.
+- Działa to tylko dla korekt pobranych po wdrożeniu. Korekty, które już są w Puli bez jednostki, administrator może przetworzyć jednorazowo (opis niżej) albo można je przypisać ręcznie. Przy ręcznym przypisaniu przychodzi zwykłe powiadomienie z Dysku.
 - Google ogranicza liczbę odbiorców emaili ze skryptu: **100 na dobę** dla zwykłego konta Gmail, **1500 na dobę** dla Google Workspace. Limit jest wspólny dla wszystkich skryptów danego konta. Gdy się skończy, administrator dostaje listę osób, do których email nie doszedł. Skrypt nie wysyła ich ponownie, więc trzeba je powiadomić ręcznie.
 - Jeśli korekta koryguje inną korektę pobraną w tej samej synchronizacji albo szczegółów faktury nie udało się odczytać, jednostkę trzeba wybrać ręcznie. Administrator dostaje o tym email.
 - Jeśli Google przerwie skrypt w trakcie wysyłania, korekta może mieć jednostkę, mimo że email nie wyszedł. To rzadkie, a taki przerwany przebieg widać w Apps Script → Wykonania.
@@ -49,6 +49,19 @@ Krok 5 to prawdziwa synchronizacja: jeśli w KSeF czeka nowa korekta, wyśle pra
 | `https://www.googleapis.com/auth/script.send_mail` | nie | **tak (jedyny nowy)** |
 
 Lista wynika z usług użytych w kodzie. Pliku `appsscript.json` nie ma w repozytorium, więc stan „przed" warto porównać w edytorze: **Przegląd → Zakresy OAuth projektu**. Skrypt nie używa Gmaila i nie ma dostępu do skrzynki.
+
+### Test wysyłki i korekty sprzed wdrożenia
+
+Funkcje poniżej uruchamia się w edytorze Apps Script (lista funkcji na górze, potem **Uruchom**), **na koncie, do którego należy automatyczna synchronizacja**. Najpierw wklej aktualny `Code.gs` (krok 4). Nowe zgody nie są potrzebne.
+
+1. `sendTestEmail` wysyła jeden email, tylko na adres z `ZHR_KSEF_ADMIN_EMAIL`. Ma temat „KSeF: faktury wymagające uwagi (1)" i słowo TEST w treści.
+2. `previewExistingCorrections` to **podgląd**. W dzienniku wykonania pokazuje, które korekty bez jednostki zostałyby przypisane, dokąd i do kogo poszedłby email. Niczego nie zmienia i nie wysyła.
+3. Sprawdź listę. Email będzie wyglądał jak przy nowej korekcie, także przy starych. Jeśli któraś jest już opłacona, a nie chcesz maila „do zapłaty", przypisz jej jednostkę ręcznie (pójdzie zwykłe powiadomienie z Dysku).
+4. `processExistingCorrections` robi to naprawdę: przypisuje jednostki, udostępnia PDF i wysyła emaile. Problemy trafiają do administratora w jednym mailu.
+
+- Wiersze, które mają już jednostkę, są pomijane, więc ponowne uruchomienie nie wysyła maili drugi raz. Nie usuwaj jednostki z przetworzonego wiersza, bo wtedy zostanie on potraktowany jak nowy.
+- Jeśli dziennik kończy się słowem „PRZERWANO" (limit czasu lub maili), uruchom tę samą funkcję ponownie. Dokończy od tego miejsca. Nie sortuj Puli między takimi uruchomieniami.
+- Korekta innej korekty może wymagać drugiego uruchomienia, bo ta pierwsza musi najpierw dostać jednostkę.
 
 **Sprawdzenie:** w arkuszu menu **KSeF → Diagnostyka** powinno pokazać `ZHR_KSEF_ADMIN_EMAIL: ustawione`.
 
