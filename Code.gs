@@ -7,6 +7,8 @@ var PROP_API_KEY = "ZHR_KSEF_API_KEY";
 var PROP_TENANT_ID = "ZHR_KSEF_TENANT_ID";
 var PROP_DRIVE_FOLDER_ID = "ZHR_KSEF_DRIVE_FOLDER_ID";
 var PROP_ADMIN_EMAIL = "ZHR_KSEF_ADMIN_EMAIL";
+// set by the script itself: the row where an interrupted run should continue
+var PROP_EXISTING_CORRECTIONS_ROW = "ZHR_KSEF_EXISTING_CORRECTIONS_ROW";
 
 var API_BASE_URL = "https://ksef.zhr.pl";
 var API_PAGE_SIZE = 100;
@@ -48,14 +50,19 @@ var HEADERS = [
 // ============================================================
 
 function syncInvoices() {
-  // two syncs at once would add the same invoices and email people twice
+  withSyncLock_(syncInvoicesLocked_);
+}
+
+// two runs at once would add the same invoices and email people twice
+function withSyncLock_(fn) {
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(0)) {
+    Logger.log("Synchronizacja już trwa. Spróbuj za kilka minut.");
     SpreadsheetApp.getActiveSpreadsheet().toast("Synchronizacja już trwa. Spróbuj za kilka minut.", "Sync KSeF");
     return;
   }
   try {
-    syncInvoicesLocked_();
+    fn();
   } finally {
     lock.releaseLock();
   }
@@ -182,6 +189,131 @@ function syncInvoicesLocked_() {
 
   // last on purpose: a mail failure must be visible but must not lose rows
   if (adminProblems.length > 0) notifyAdmin_(adminProblems);
+}
+
+// ============================================================
+// Korekty, które były w Puli przed wdrożeniem — uruchamiane ręcznie z edytora
+// ============================================================
+
+// Only lists in the execution log what processExistingCorrections would do.
+function previewExistingCorrections() {
+  withSyncLock_(function() { runExistingCorrections_(true); });
+}
+
+function processExistingCorrections() {
+  withSyncLock_(function() { runExistingCorrections_(false); });
+}
+
+function runExistingCorrections_(dryRun) {
+  var startedAt = Date.now();
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var pula = ss.getSheetByName(SHEET_PULA);
+  if (!pula) throw new Error("Brak zakładki '" + SHEET_PULA + "'.");
+
+  var config = getConfig();
+  var unitsById = getUnitsByInvoiceId_(pula);
+  var lastRow = pula.getLastRow();
+  var rows = pula.getRange(1, 1, lastRow, HEADERS.length).getValues();
+  var invoices = fetchAllInvoices(config);
+  var invoicesById = {};
+  invoices.forEach(function(inv) { invoicesById[inv.id] = inv; });
+
+  // shortcut: continues by row number, sorting Pula between two partial runs can skip rows; run again from the start then
+  var props = PropertiesService.getScriptProperties();
+  var resumeKey = PROP_EXISTING_CORRECTIONS_ROW + (dryRun ? "_PREVIEW" : "");
+  var row = Number(props.getProperty(resumeKey)) || 2;
+  if (row > lastRow) row = 2;
+
+  var done = [];
+  var problems = [];
+  var stopReason = "";
+  Logger.log((dryRun ? "PODGLĄD, nic nie zmieniam i nie wysyłam. " : "") + "Sprawdzam wiersze " + row + "-" + lastRow + ".");
+
+  for (; row <= lastRow; row++) {
+    var id = rows[row - 1][COL.INVOICE_ID - 1];
+    if (!id || unitsById[id]) continue;
+    if (Date.now() - startedAt > SYNC_TIME_BUDGET_MS) { stopReason = "limit czasu"; break; }
+
+    var inv = invoicesById[id] || {
+      id: id,
+      invoiceNumber: rows[row - 1][COL.NR_FAKTURY - 1],
+      ksefNumber: rows[row - 1][COL.NUMER_KSEF - 1],
+      sellerName: rows[row - 1][COL.SPRZEDAWCA - 1]
+    };
+    var label = "Wiersz " + row + ": " + describeInvoice_(inv);
+
+    var details;
+    try {
+      details = fetchInvoiceDetails_(config, id);
+    } catch (err) {
+      stopReason = "limit Google (" + err + ")";
+      break;
+    }
+    if (!details) {
+      problems.push(label + ": nie udało się odczytać szczegółów, więc nie wiadomo, czy to korekta.");
+      continue;
+    }
+    if (CORRECTION_TYPES.indexOf(details.invoiceType) === -1) continue;
+
+    label += ", " + describeCorrectionAmount_(inv);
+    try {
+      var refs = details.daneFaKorygowanej || [];
+      var resolved = resolveCorrectionUnit_(refs, inv, invoices, unitsById);
+      if (!resolved.unitName) {
+        problems.push(label + ". " + resolved.problem);
+        continue;
+      }
+
+      var emails = getEmailsForUnit(resolved.unitName, getOrCreateUprawnieniaSheet(ss));
+      // a row with a unit is never retried, so do not assign what cannot be emailed today
+      if (!dryRun && MailApp.getRemainingDailyQuota() <= emails.length) {
+        stopReason = "dzienny limit emaili, dokończ po 24 godzinach";
+        break;
+      }
+
+      if (!dryRun) {
+        var unitCell = pula.getRange(row, COL.WYDARZENIE);
+        // someone may have edited or sorted the sheet since it was read
+        if (unitCell.getValue() || pula.getRange(row, COL.INVOICE_ID).getValue() !== id) {
+          problems.push(label + ". Wiersz zmienił się w trakcie pracy, pominięto. Uruchom funkcję ponownie.");
+          continue;
+        }
+        unitCell.setValue(resolved.unitName);
+        SpreadsheetApp.flush();
+      }
+      unitsById[id] = resolved.unitName;
+      done.push(label + " -> " + resolved.unitName + ", email do: " + (emails.join(", ") || "BRAK ADRESÓW"));
+
+      if (!dryRun) {
+        var pdfCell = pula.getRange(row, COL.PDF);
+        var richText = pdfCell.getRichTextValue();
+        problems = problems.concat(notifyAboutCorrection_({
+          unitName: resolved.unitName,
+          pdfUrl: richText ? richText.getLinkUrl() : pdfCell.getValue(),
+          inv: inv,
+          refs: refs,
+          payment: details.payment
+        }));
+      }
+    } catch (err) {
+      problems.push(label + ": przerwał błąd (" + err + "). Sprawdź w Puli, czy ma jednostkę; jeśli tak, powiadom te osoby ręcznie.");
+    }
+  }
+
+  if (stopReason) props.setProperty(resumeKey, String(row));
+  else props.deleteProperty(resumeKey);
+
+  Logger.log((dryRun ? "Do przypisania: " : "Przypisano: ") + done.length + "\n" + done.join("\n"));
+  Logger.log("Do ręcznego sprawdzenia: " + problems.length + "\n" + problems.join("\n"));
+  Logger.log(stopReason ? "PRZERWANO na wierszu " + row + " z " + lastRow + ": " + stopReason + ". Uruchom funkcję ponownie, dokończy od tego miejsca."
+                        : "Koniec, sprawdzono wszystkie wiersze.");
+
+  if (!dryRun && problems.length > 0) notifyAdmin_(problems);
+}
+
+// Sends one email, only to the admin address.
+function sendTestEmail() {
+  notifyAdmin_(["TEST: wysyłka maili działa, nic nie trzeba robić."]);
 }
 
 // ============================================================
@@ -476,7 +608,8 @@ function getUnitsByInvoiceId_(sheet) {
 
   var values = sheet.getRange(2, 1, lastRow - 1, HEADERS.length).getValues();
   for (var i = 0; i < values.length; i++) {
-    units[values[i][COL.INVOICE_ID - 1]] = values[i][COL.WYDARZENIE - 1];
+    var id = values[i][COL.INVOICE_ID - 1];
+    units[id] = units[id] || values[i][COL.WYDARZENIE - 1]; // a duplicated row without a unit must not hide the unit
   }
   return units;
 }
