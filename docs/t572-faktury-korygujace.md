@@ -61,6 +61,7 @@ Funkcje poniżej uruchamia się w edytorze Apps Script (lista funkcji na górze,
 
 - Wiersze, które mają już jednostkę, są pomijane, więc ponowne uruchomienie nie wysyła maili drugi raz. Nie usuwaj jednostki z przetworzonego wiersza, bo wtedy zostanie on potraktowany jak nowy.
 - Jeśli dziennik kończy się słowem „PRZERWANO" (limit czasu lub maili), uruchom tę samą funkcję ponownie. Dokończy od tego miejsca. Nie sortuj Puli między takimi uruchomieniami.
+- **Awaryjnie:** jeśli emaile do jednostek („Nowa faktura korygująca: ...") już wyszły, a w Puli brakuje jednostek, nie uruchamiaj ponownie `processExistingCorrections`. Uruchom `previewExistingCorrections` i porównaj listę z wysłanymi emailami. Jeśli się zgadza, uruchom `assignExistingCorrectionsWithoutEmail`: zapisze same jednostki, bez maili i udostępniania. Jeśli na liście jest korekta, o której nikt nie dostał maila, najpierw powiadom te osoby ręcznie, bo skrypt już tego nie zrobi.
 - Korekta innej korekty może wymagać drugiego uruchomienia, bo ta pierwsza musi najpierw dostać jednostkę.
 
 **Sprawdzenie:** w arkuszu menu **KSeF → Diagnostyka** powinno pokazać `ZHR_KSEF_ADMIN_EMAIL: ustawione`.

@@ -25,7 +25,7 @@ const pulaRow = (inv, unit) =>
 const parsed = (overrides) => ({ ...PARSED_KOR, ...overrides });
 const ref = (inv, overrides) => ({ numer: inv.invoiceNumber, dataWystawienia: inv.issueDate, nrKsef: inv.ksefNumber, ...overrides });
 
-function fakeSheet(name, rows) {
+function fakeSheet(name, rows, options = {}) {
   const chain = (target) => new Proxy(target, { get: (t, k) => (k in t ? t[k] : () => chain(t)) });
   return chain({
     rows,
@@ -36,7 +36,7 @@ function fakeSheet(name, rows) {
       getRow: () => row, getColumn: () => col, getNumRows: () => numRows, getNumColumns: () => numCols,
       getValue: () => rows[row - 1][col - 1],
       getValues: () => rows.slice(row - 1, row - 1 + numRows).map((r) => r.slice(col - 1, col - 1 + numCols)),
-      setValue: (value) => { rows[row - 1][col - 1] = value; },
+      setValue: (value) => { if (!options.ignoreWrites) rows[row - 1][col - 1] = value; },
       setValues: (values) => values.forEach((v, i) => {
         const target = (rows[row - 1 + i] ||= []);
         v.forEach((cell, j) => { target[col - 1 + j] = cell; });
@@ -60,7 +60,7 @@ function setup(opts = {}) {
   };
   const calls = { shares: [], mails: [], urls: [], logs: [] };
   const sheets = {
-    Pula: fakeSheet("Pula", [HEADER, ...o.pula]),
+    Pula: fakeSheet("Pula", [HEADER, ...o.pula], o),
     Uprawnienia: fakeSheet("Uprawnienia", [["Jednostka", "Email"], ...o.uprawnienia])
   };
   const props = {
@@ -483,4 +483,39 @@ test("sendTestEmail sends one email, only to the admin", () => {
   assert.match(env.calls.mails[0].body, /TEST/);
   assert.equal(env.calls.shares.length + env.calls.urls.length, 0);
   assert.throws(() => setup({ adminEmail: null }).context.sendTestEmail(), /ZHR_KSEF_ADMIN_EMAIL/);
+});
+
+test("a unit write that Sheets silently ignores: nobody is emailed, admin told", () => {
+  const env = existing({ ignoreWrites: true });
+  env.context.processExistingCorrections();
+  assert.equal(unitOf(env, "kor"), "");
+  assert.equal(userMails(env).length + env.calls.shares.length, 0);
+  assert.equal(adminMails(env).length, 1);
+  assert.match(adminMails(env)[0].body, /jednostka nie zapisała się/);
+});
+
+test("a blank duplicate row of an assigned invoice is named in the log", () => {
+  const env = existing({ pula: [pulaRow(CORRECTION, ""), pulaRow(CORRECTION, ""), pulaRow(ORIGINAL, "Obóz Alfa")] });
+  env.context.processExistingCorrections();
+  assert.equal(userMails(env).length, 2);
+  assert.match(logs(env), /Wiersz 3.*duplikat/);
+});
+
+test("recovery writes only the units: no email to anyone, no share", () => {
+  const missing = { ...CORRECTION, id: "kor2", invoiceNumber: "KOR/8/2026" };
+  const env = existing({
+    invoices: [CORRECTION, missing, ORIGINAL],
+    pula: [pulaRow(CORRECTION, ""), pulaRow(missing, ""), pulaRow(ORIGINAL, "Obóz Alfa")],
+    details: { kor: parsed(), kor2: parsed({ daneFaKorygowanej: [] }) },
+    mailQuota: 0
+  });
+  env.context.assignExistingCorrectionsWithoutEmail();
+  assert.equal(unitOf(env, "kor"), "Obóz Alfa");
+  assert.equal(unitOf(env, "kor2"), "");
+  assert.equal(env.calls.mails.length + env.calls.shares.length, 0);
+  assert.match(logs(env), /BEZ MAILI/);
+  assert.match(logs(env), /KOR\/8\/2026/);
+  env.options.mailQuota = 100;
+  env.context.processExistingCorrections();
+  assert.equal(userMails(env).length, 0, "a later real run does not email the recovered row");
 });

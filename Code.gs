@@ -204,7 +204,12 @@ function processExistingCorrections() {
   withSyncLock_(function() { runExistingCorrections_(false); });
 }
 
-function runExistingCorrections_(dryRun) {
+// Recovery: writes only the units, for corrections whose people were already emailed.
+function assignExistingCorrectionsWithoutEmail() {
+  withSyncLock_(function() { runExistingCorrections_(false, true); });
+}
+
+function runExistingCorrections_(dryRun, withoutEmail) {
   var startedAt = Date.now();
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var pula = ss.getSheetByName(SHEET_PULA);
@@ -220,18 +225,24 @@ function runExistingCorrections_(dryRun) {
 
   // shortcut: continues by row number, sorting Pula between two partial runs can skip rows; run again from the start then
   var props = PropertiesService.getScriptProperties();
-  var resumeKey = PROP_EXISTING_CORRECTIONS_ROW + (dryRun ? "_PREVIEW" : "");
+  var resumeKey = PROP_EXISTING_CORRECTIONS_ROW + (dryRun ? "_PREVIEW" : withoutEmail ? "_NO_EMAIL" : "");
   var row = Number(props.getProperty(resumeKey)) || 2;
   if (row > lastRow) row = 2;
 
   var done = [];
   var problems = [];
   var stopReason = "";
-  Logger.log((dryRun ? "PODGLĄD, nic nie zmieniam i nie wysyłam. " : "") + "Sprawdzam wiersze " + row + "-" + lastRow + ".");
+  Logger.log((dryRun ? "PODGLĄD, nic nie zmieniam i nie wysyłam. " : withoutEmail ? "BEZ MAILI, zapisuję tylko jednostki. " : "") + "Sprawdzam wiersze " + row + "-" + lastRow + ".");
 
   for (; row <= lastRow; row++) {
     var id = rows[row - 1][COL.INVOICE_ID - 1];
-    if (!id || unitsById[id]) continue;
+    if (!id) continue;
+    if (unitsById[id]) {
+      if (!rows[row - 1][COL.WYDARZENIE - 1]) {
+        Logger.log("Wiersz " + row + ": duplikat faktury, która ma już jednostkę " + unitsById[id] + ". Pominięto.");
+      }
+      continue;
+    }
     if (Date.now() - startedAt > SYNC_TIME_BUDGET_MS) { stopReason = "limit czasu"; break; }
 
     var inv = invoicesById[id] || {
@@ -266,7 +277,7 @@ function runExistingCorrections_(dryRun) {
 
       var emails = getEmailsForUnit(resolved.unitName, getOrCreateUprawnieniaSheet(ss));
       // a row with a unit is never retried, so do not assign what cannot be emailed today
-      if (!dryRun && MailApp.getRemainingDailyQuota() <= emails.length) {
+      if (!dryRun && !withoutEmail && MailApp.getRemainingDailyQuota() <= emails.length) {
         stopReason = "dzienny limit emaili, dokończ po 24 godzinach";
         break;
       }
@@ -280,11 +291,18 @@ function runExistingCorrections_(dryRun) {
         }
         unitCell.setValue(resolved.unitName);
         SpreadsheetApp.flush();
+        // the unit marks the row as done, so never email before it is really in the sheet
+        var saved = pula.getRange(row, COL.WYDARZENIE).getValue();
+        if (saved !== resolved.unitName) {
+          problems.push(label + ": jednostka nie zapisała się w Puli (jest „" + saved + "”, powinno być „" +
+                        resolved.unitName + "”). Nikt nie dostał emaila. Sprawdź tę komórkę, np. czy nie jest scalona.");
+          continue;
+        }
       }
       unitsById[id] = resolved.unitName;
-      done.push(label + " -> " + resolved.unitName + ", email do: " + (emails.join(", ") || "BRAK ADRESÓW"));
+      done.push(label + " -> " + resolved.unitName + (withoutEmail ? ", bez emaila do: " : ", email do: ") + (emails.join(", ") || "BRAK ADRESÓW"));
 
-      if (!dryRun) {
+      if (!dryRun && !withoutEmail) {
         var pdfCell = pula.getRange(row, COL.PDF);
         var richText = pdfCell.getRichTextValue();
         problems = problems.concat(notifyAboutCorrection_({
@@ -308,7 +326,7 @@ function runExistingCorrections_(dryRun) {
   Logger.log(stopReason ? "PRZERWANO na wierszu " + row + " z " + lastRow + ": " + stopReason + ". Uruchom funkcję ponownie, dokończy od tego miejsca."
                         : "Koniec, sprawdzono wszystkie wiersze.");
 
-  if (!dryRun && problems.length > 0) notifyAdmin_(problems);
+  if (!dryRun && !withoutEmail && problems.length > 0) notifyAdmin_(problems);
 }
 
 // Sends one email, only to the admin address.
