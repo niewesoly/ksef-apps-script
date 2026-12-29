@@ -140,6 +140,8 @@ function syncInvoicesLocked_() {
 
   if (newRows.length > 0) {
     var startRow = pula.getLastRow() + 1;
+    // the original's unit may be gone from the dropdown (archived camp); updateDropdowns restores the rule
+    pula.getRange(startRow, COL.WYDARZENIE, newRows.length, 1).clearDataValidations();
     pula.getRange(startRow, 1, newRows.length, HEADERS.length).setValues(newRows);
 
     SpreadsheetApp.flush();
@@ -289,8 +291,12 @@ function runExistingCorrections_(dryRun, withoutEmail) {
           problems.push(label + ". Wiersz zmienił się w trakcie pracy, pominięto. Uruchom funkcję ponownie.");
           continue;
         }
+        // the original's unit may be gone from the dropdown (archived camp), which would reject the write
+        var dropdownRule = unitCell.getDataValidation();
+        unitCell.clearDataValidations();
         unitCell.setValue(resolved.unitName);
         SpreadsheetApp.flush();
+        unitCell.setDataValidation(dropdownRule);
         // the unit marks the row as done, so never email before it is really in the sheet
         var saved = pula.getRange(row, COL.WYDARZENIE).getValue();
         if (saved !== resolved.unitName) {
@@ -318,12 +324,17 @@ function runExistingCorrections_(dryRun, withoutEmail) {
     }
   }
 
-  if (stopReason) props.setProperty(resumeKey, String(row));
-  else props.deleteProperty(resumeKey);
+  if (stopReason) {
+    props.setProperty(resumeKey, String(row));
+    problems.unshift("NIEDOKOŃCZONE: przerwano na wierszu " + row + " z " + lastRow + " (" + stopReason +
+                     "). Uruchom tę samą funkcję ponownie, dokończy od tego miejsca.");
+  } else {
+    props.deleteProperty(resumeKey);
+  }
 
   Logger.log((dryRun ? "Do przypisania: " : "Przypisano: ") + done.length + "\n" + done.join("\n"));
   Logger.log("Do ręcznego sprawdzenia: " + problems.length + "\n" + problems.join("\n"));
-  Logger.log(stopReason ? "PRZERWANO na wierszu " + row + " z " + lastRow + ": " + stopReason + ". Uruchom funkcję ponownie, dokończy od tego miejsca."
+  Logger.log(stopReason ? "PRZERWANO na wierszu " + row + " z " + lastRow + ". Uruchom funkcję ponownie."
                         : "Koniec, sprawdzono wszystkie wiersze.");
 
   if (!dryRun && !withoutEmail && problems.length > 0) notifyAdmin_(problems);
@@ -726,13 +737,13 @@ function resolveCorrectionUnit_(refs, correction, invoices, unitsById) {
   var unitName = "";
   for (var i = 0; i < refs.length; i++) {
     var original = findOriginalInvoice_(refs[i], correction, invoices);
-    var unit = original ? unitsById[original.id] : "";
+    var number = refs[i].numer || refs[i].nrKsef;
+    if (!original) {
+      return { unitName: "", problem: "Nie znaleziono faktury korygowanej " + number + ". Przypisz jednostkę ręcznie." };
+    }
+    var unit = unitsById[original.id];
     if (!unit) {
-      return {
-        unitName: "",
-        problem: "Nie znaleziono w Puli faktury korygowanej " + (refs[i].numer || refs[i].nrKsef) +
-                 " z przypisaną jednostką. Przypisz jednostkę ręcznie."
-      };
+      return { unitName: "", problem: "Faktura korygowana " + number + " nie ma przypisanej jednostki. Przypisz jednostkę obu fakturom." };
     }
     if (unitName && unit !== unitName) {
       return { unitName: "", problem: "Korekta dotyczy faktur z różnych jednostek. Przypisz jednostkę ręcznie." };
