@@ -6,11 +6,14 @@
 var PROP_API_KEY = "ZHR_KSEF_API_KEY";
 var PROP_TENANT_ID = "ZHR_KSEF_TENANT_ID";
 var PROP_DRIVE_FOLDER_ID = "ZHR_KSEF_DRIVE_FOLDER_ID";
+var PROP_ADMIN_EMAIL = "ZHR_KSEF_ADMIN_EMAIL";
 
 var API_BASE_URL = "https://ksef.zhr.pl";
 var API_PAGE_SIZE = 100;
 var SYNC_INTERVAL_MINUTES = 30;
 var VALIDATION_MAX_ROWS = 1000;
+var SYNC_TIME_BUDGET_MS = 4 * 60 * 1000; // Apps Script kills a run after 6 minutes
+var CORRECTION_TYPES = ["KOR", "KOR_ZAL", "KOR_ROZ"];
 
 var SHEET_PULA = "Pula";
 var SHEET_CONFIG = "Konfiguracja";
@@ -45,26 +48,52 @@ var HEADERS = [
 // ============================================================
 
 function syncInvoices() {
+  // two syncs at once would add the same invoices and email people twice
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(0)) {
+    SpreadsheetApp.getActiveSpreadsheet().toast("Synchronizacja już trwa. Spróbuj za kilka minut.", "Sync KSeF");
+    return;
+  }
+  try {
+    syncInvoicesLocked_();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function syncInvoicesLocked_() {
+  var startedAt = Date.now();
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var pula = getOrCreatePula(ss);
   var config = getConfig();
   var folder = getDriveFolder();
 
   var existingIds = getExistingInvoiceIds(pula);
+  var unitsById = getUnitsByInvoiceId_(pula);
   var invoices = fetchAllInvoices(config);
 
   var newRows = [];
+  var adminProblems = [];
+  var assignedCorrections = [];
   var quotaHit = false;
+  var timeUp = false;
   for (var i = 0; i < invoices.length; i++) {
     var inv = invoices[i];
     if (existingIds[inv.id]) continue;
+    if (Date.now() - startedAt > SYNC_TIME_BUDGET_MS) {
+      timeUp = true;
+      break;
+    }
+    existingIds[inv.id] = true; // the API can list an invoice twice when pages shift
 
     var sellerName = inv.sellerName || "";
     var buyerName = inv.buyerName || "";
     var grossAmount = inv.grossAmount !== undefined ? inv.grossAmount : "";
 
     var pdfDriveUrl;
+    var details;
     try {
+      details = fetchInvoiceDetails_(config, inv.id);
       pdfDriveUrl = fetchAndSavePdf(config, folder, inv.id, inv.invoiceNumber || inv.ksefNumber || inv.id);
     } catch (err) {
       var msg = String(err);
@@ -76,6 +105,19 @@ function syncInvoices() {
       throw err;
     }
 
+    var unitName = "";
+    if (!details) {
+      adminProblems.push(describeInvoice_(inv) + ": nie udało się odczytać szczegółów, więc nie wiadomo, czy to korekta. Sprawdź ją ręcznie.");
+    } else if (CORRECTION_TYPES.indexOf(details.invoiceType) !== -1) {
+      var resolved = resolveCorrectionUnit_(details.daneFaKorygowanej || [], inv, invoices, unitsById);
+      unitName = resolved.unitName;
+      if (unitName) {
+        assignedCorrections.push({ unitName: unitName, pdfUrl: pdfDriveUrl, inv: inv, refs: details.daneFaKorygowanej, payment: details.payment });
+      } else {
+        adminProblems.push(describeInvoice_(inv) + ", " + describeCorrectionAmount_(inv) + ". " + resolved.problem);
+      }
+    }
+
     newRows.push([
       inv.invoiceNumber || "",
       inv.ksefNumber || "",
@@ -84,7 +126,7 @@ function syncInvoices() {
       grossAmount,
       buyerName,
       pdfDriveUrl,
-      "",
+      unitName,
       inv.id
     ]);
   }
@@ -93,14 +135,37 @@ function syncInvoices() {
     var startRow = pula.getLastRow() + 1;
     pula.getRange(startRow, 1, newRows.length, HEADERS.length).setValues(newRows);
 
-    formatNewRows(pula, startRow, newRows.length);
-    updateDropdowns(pula);
+    SpreadsheetApp.flush();
+
+    // the rows are saved and will not be synced again, so a cosmetic error must not stop the notifications
+    try {
+      formatNewRows(pula, startRow, newRows.length);
+      updateDropdowns(pula);
+    } catch (err) {
+      adminProblems.push("Nowe wiersze zapisano, ale bez pełnego formatowania lub list wyboru (" + err + ").");
+    }
+  }
+
+  // only after the rows are saved: a retried sync must not email people twice
+  for (var c = 0; c < assignedCorrections.length; c++) {
+    try {
+      adminProblems = adminProblems.concat(notifyAboutCorrection_(assignedCorrections[c]));
+    } catch (err) {
+      adminProblems.push(describeInvoice_(assignedCorrections[c].inv) + ". Przypisano do: " + assignedCorrections[c].unitName +
+                         ", ale powiadomienie przerwał błąd (" + err + "). Powiadom te osoby ręcznie.");
+    }
   }
 
   if (quotaHit) {
     SpreadsheetApp.getActiveSpreadsheet().toast(
       "Limit pasma Apps Script wyczerpany. Dodano " + newRows.length + " faktur. Reszta — po reset limitu (co 24h, o północy PT).",
       "Sync KSeF — limit",
+      10
+    );
+  } else if (timeUp) {
+    SpreadsheetApp.getActiveSpreadsheet().toast(
+      "Dodano " + newRows.length + " faktur. Reszta zostanie pobrana przy następnej synchronizacji.",
+      "Sync KSeF — limit czasu",
       10
     );
   } else if (newRows.length > 0) {
@@ -114,6 +179,9 @@ function syncInvoices() {
       "Sync KSeF"
     );
   }
+
+  // last on purpose: a mail failure must be visible but must not lose rows
+  if (adminProblems.length > 0) notifyAdmin_(adminProblems);
 }
 
 // ============================================================
@@ -139,6 +207,7 @@ function setup() {
     "   • " + PROP_API_KEY + " — klucz API\n" +
     "   • " + PROP_TENANT_ID + " — ID tenanta\n" +
     "   • " + PROP_DRIVE_FOLDER_ID + " — ID folderu na shared drive\n" +
+    "   • " + PROP_ADMIN_EMAIL + " — email administratora (korekty wymagające uwagi)\n" +
     "4. W: Rozszerzenia → Apps Script → Services → kliknij '+' → Drive API → v3 → Add.\n" +
     "5. Uruchom 'Synchronizuj faktury' z menu KSeF.",
     ui.ButtonSet.OK
@@ -198,6 +267,8 @@ function diagnostics() {
 
   var folderProp = PropertiesService.getScriptProperties().getProperty(PROP_DRIVE_FOLDER_ID);
   report.push("Script Property " + PROP_DRIVE_FOLDER_ID + ": " + (folderProp ? "ustawione" : "BRAK"));
+  var adminProp = PropertiesService.getScriptProperties().getProperty(PROP_ADMIN_EMAIL);
+  report.push("Script Property " + PROP_ADMIN_EMAIL + ": " + (adminProp ? "ustawione" : "BRAK"));
 
   var uprSheet = ss.getSheetByName(SHEET_UPRAWNIENIA);
   if (!uprSheet) {
@@ -270,6 +341,24 @@ function fetchAllInvoices(config) {
   }
 
   return all;
+}
+
+// parsedData = invoice XML already parsed by zhr-ksef; null when unavailable
+function fetchInvoiceDetails_(config, invoiceId) {
+  var url = config.baseUrl + "/api/v1/tenants/" + config.tenantId + "/invoices/" + invoiceId;
+  try {
+    var response = UrlFetchApp.fetch(url, {
+      method: "get",
+      headers: { "X-API-Key": config.apiKey },
+      muteHttpExceptions: true
+    });
+    if (response.getResponseCode() !== 200) return null;
+    return JSON.parse(response.getContentText()).invoice.parsedData || null;
+  } catch (err) {
+    if (String(err).indexOf("quota") !== -1) throw err;
+    Logger.log("fetchInvoiceDetails_ error (invoiceId=" + invoiceId + "): " + err);
+    return null;
+  }
 }
 
 function fetchAndSavePdf(config, folder, invoiceId, fileName) {
@@ -380,6 +469,17 @@ function getExistingInvoiceIds(sheet) {
   return ids;
 }
 
+function getUnitsByInvoiceId_(sheet) {
+  var units = {};
+  var lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return units;
+
+  var values = sheet.getRange(2, 1, lastRow - 1, HEADERS.length).getValues();
+  for (var i = 0; i < values.length; i++) {
+    units[values[i][COL.INVOICE_ID - 1]] = values[i][COL.WYDARZENIE - 1];
+  }
+  return units;
+}
 
 function updateDropdowns(pula) {
   var lastRow = pula.getLastRow();
@@ -445,6 +545,124 @@ function createTimeTrigger() {
     .timeBased()
     .everyMinutes(SYNC_INTERVAL_MINUTES)
     .create();
+}
+
+// ============================================================
+// Helpers — Faktury korygujące
+// ============================================================
+
+function findOriginalInvoice_(ref, correction, invoices) {
+  var i;
+  if (ref.nrKsef) {
+    for (i = 0; i < invoices.length; i++) {
+      if (invoices[i].ksefNumber === ref.nrKsef) return invoices[i];
+    }
+  }
+  if (!ref.numer) return null;
+  // the invoice number alone is not unique, so seller and date must match too
+  for (i = 0; i < invoices.length; i++) {
+    if (invoices[i].invoiceNumber === ref.numer &&
+        invoices[i].sellerNip === correction.sellerNip &&
+        invoices[i].issueDate === ref.dataWystawienia) return invoices[i];
+  }
+  return null;
+}
+
+function resolveCorrectionUnit_(refs, correction, invoices, unitsById) {
+  if (refs.length === 0) {
+    return { unitName: "", problem: "Korekta nie wskazuje faktury korygowanej. Przypisz jednostkę ręcznie." };
+  }
+  var unitName = "";
+  for (var i = 0; i < refs.length; i++) {
+    var original = findOriginalInvoice_(refs[i], correction, invoices);
+    var unit = original ? unitsById[original.id] : "";
+    if (!unit) {
+      return {
+        unitName: "",
+        problem: "Nie znaleziono w Puli faktury korygowanej " + (refs[i].numer || refs[i].nrKsef) +
+                 " z przypisaną jednostką. Przypisz jednostkę ręcznie."
+      };
+    }
+    if (unitName && unit !== unitName) {
+      return { unitName: "", problem: "Korekta dotyczy faktur z różnych jednostek. Przypisz jednostkę ręcznie." };
+    }
+    unitName = unit;
+  }
+  return { unitName: unitName, problem: "" };
+}
+
+function describeInvoice_(inv) {
+  return (inv.invoiceNumber || inv.ksefNumber) + " (" + (inv.sellerName || "?") + ")";
+}
+
+// on a corrective invoice the gross amount (P_15) is the difference, not the new total
+function describeCorrectionAmount_(inv) {
+  if (inv.grossAmount === null || inv.grossAmount === undefined || inv.grossAmount === "") return "kwota do sprawdzenia w PDF";
+  var amount = Number(inv.grossAmount);
+  if (amount === 0) return "bez zmiany kwoty";
+  return (amount > 0 ? "dopłata " : "zwrot / pomniejszenie ") +
+         Math.abs(amount).toFixed(2).replace(".", ",") + " " + (inv.currency || "PLN");
+}
+
+function buildCorrectionEmail_(correction) {
+  var inv = correction.inv;
+  var amount = describeCorrectionAmount_(inv);
+  var paid = correction.payment && correction.payment.zaplacono === "1";
+  var numbers = correction.refs.map(function(ref) { return ref.numer || ref.nrKsef; }).join(", ");
+  return {
+    subject: "Nowa faktura korygująca: " + (inv.invoiceNumber || inv.ksefNumber) + ", " + amount,
+    body: "Nowa faktura korygująca dla Ciebie: " + describeInvoice_(inv) + ", korekta do " + numbers + ".\n\n" +
+          "Kwota: " + amount + (Number(inv.grossAmount) > 0 ? (paid ? " - sprzedawca oznaczył jako zapłacone" : " - do zapłaty") : "") + "\n" +
+          "Wydarzenie / Jednostka: " + correction.unitName + "\n" +
+          "PDF: " + (correction.pdfUrl || "niedostępny, skontaktuj się z administratorem")
+  };
+}
+
+// Shares the PDF silently and sends our own email. Returns problems for the admin.
+function notifyAboutCorrection_(correction) {
+  var problems = [];
+  var prefix = describeInvoice_(correction.inv) + ", " + describeCorrectionAmount_(correction.inv) +
+               ". Przypisano do: " + correction.unitName + ", ale ";
+
+  var fileId = extractDriveFileId(correction.pdfUrl);
+  if (!fileId) {
+    problems.push(prefix + "brak pliku PDF.");
+  } else {
+    var stats = shareRowByUnit(correction.unitName, fileId, true);
+    if (stats.errors > 0) problems.push(prefix + "nie udało się udostępnić PDF (liczba osób: " + stats.errors + "). Udostępnij plik ręcznie.");
+  }
+
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var emails = getEmailsForUnit(correction.unitName, getOrCreateUprawnieniaSheet(ss));
+  if (emails.length === 0) {
+    problems.push(prefix + "ta jednostka nie ma adresów w zakładce Uprawnienia. Nikt nie dostał powiadomienia.");
+  }
+
+  var message = buildCorrectionEmail_(correction);
+  for (var i = 0; i < emails.length; i++) {
+    try {
+      // the last email of the day is kept for the admin summary
+      if (MailApp.getRemainingDailyQuota() <= 1) throw new Error("wyczerpany dzienny limit emaili MailApp");
+      MailApp.sendEmail(emails[i], message.subject, message.body);
+    } catch (err) {
+      problems.push(prefix + "nie wysłano emaila do " + emails[i] + " (" + err + "). Powiadom tę osobę ręcznie.");
+    }
+  }
+  return problems;
+}
+
+function notifyAdmin_(problems) {
+  var body = "Te faktury wymagają uwagi:\n\n- " + problems.join("\n- ");
+  var adminEmail = PropertiesService.getScriptProperties().getProperty(PROP_ADMIN_EMAIL);
+  if (!adminEmail) {
+    throw new Error("Faktury zapisano, ale brak adresu administratora. Ustaw Script Property '" + PROP_ADMIN_EMAIL + "'. " + body);
+  }
+  try {
+    MailApp.sendEmail(adminEmail, "KSeF: faktury wymagające uwagi (" + problems.length + ")", body);
+  } catch (err) {
+    // fail the run so the problems stay visible in the execution log
+    throw new Error("Faktury zapisano, ale nie wysłano podsumowania do administratora (" + err + "). " + body);
+  }
 }
 
 // ============================================================
@@ -540,7 +758,7 @@ function getEmailsForUnit(unitName, uprawnieniaSheet) {
   return result;
 }
 
-function shareFileWithUser(fileId, email) {
+function shareFileWithUser(fileId, email, silent) {
   if (typeof Drive === "undefined") {
     Logger.log("shareFileWithUser: Advanced Drive Service nie jest włączone. Włącz w Apps Script: Services → Drive API → v3 → Add.");
     return "error";
@@ -569,7 +787,7 @@ function shareFileWithUser(fileId, email) {
         },
         fileId,
         {
-          sendNotificationEmail: true,
+          sendNotificationEmail: !silent,
           supportsAllDrives: true
         }
       );
@@ -581,7 +799,7 @@ function shareFileWithUser(fileId, email) {
   }
 }
 
-function shareRowByUnit(unitName, fileId) {
+function shareRowByUnit(unitName, fileId, silent) {
   var stats = { added: 0, skipped: 0, errors: 0 };
   if (!unitName || !fileId) return stats;
 
@@ -591,7 +809,7 @@ function shareRowByUnit(unitName, fileId) {
   if (emails.length === 0) return stats;
 
   for (var i = 0; i < emails.length; i++) {
-    var result = shareFileWithUser(fileId, emails[i]);
+    var result = shareFileWithUser(fileId, emails[i], silent);
     if (result === "added") stats.added++;
     else if (result === "skipped") stats.skipped++;
     else stats.errors++;
