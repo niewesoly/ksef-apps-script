@@ -70,12 +70,20 @@ function setup(opts = {}) {
     getBlob: () => ({ setName: (n) => ({ name: n }) })
   });
   const richText = { setText: () => richText, setLinkUrl: () => richText, build: () => ({}) };
+  const lock = { held: Boolean(o.lockHeld) };
+  let now = 0;
   const context = vm.createContext({
+    Date: { now: () => (now += o.msPerClockRead || 0) },
+    LockService: { getScriptLock: () => ({
+      tryLock: () => (lock.held ? false : (lock.held = true)),
+      releaseLock: () => { lock.held = false; }
+    }) },
     Logger: { log() {} },
     Utilities: { sleep() {} },
     PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props[k] || null }) },
     SpreadsheetApp: {
       getActiveSpreadsheet: () => ({ getSheetByName: (n) => sheets[n] || null, toast() {} }),
+      flush() {},
       newRichTextValue: () => richText
     },
     DriveApp: {
@@ -109,7 +117,7 @@ function setup(opts = {}) {
     } }
   });
   vm.runInContext(SOURCE, context);
-  return { context, calls, pula: sheets.Pula.rows, sync: () => context.syncInvoices() };
+  return { context, calls, lock, pula: sheets.Pula.rows, sync: () => context.syncInvoices() };
 }
 
 const rowOf = (env, id) => env.pula.find((r) => r[8] === id);
@@ -259,6 +267,61 @@ for (const opts of [{ detailsStatus: 500 }, { detailsError: "DNS error" }]) {
     assertLeftToAdmin(env);
   });
 }
+
+for (const [name, brokenFn, emailed] of [
+  ["formatting", "formatNewRows", 2],
+  ["dropdowns", "updateDropdowns", 2],
+  ["reading addresses", "getEmailsForUnit", 0]
+]) {
+  test("error in " + name + " after the rows are saved: admin told", () => {
+    const env = setup();
+    env.context[brokenFn] = () => { throw new Error("Service error: Spreadsheets"); };
+    env.sync();
+    assert.equal(unitOf(env, "kor"), "Obóz Alfa");
+    assert.equal(userMails(env).length, emailed);
+    assert.equal(adminMails(env).length, 1);
+    assert.match(adminMails(env)[0].body, /Service error: Spreadsheets/);
+  });
+}
+
+test("a sync already running: nothing happens, its lock is kept", () => {
+  const env = setup({ lockHeld: true });
+  env.sync();
+  assert.equal(env.calls.urls.length + env.calls.mails.length, 0);
+  assert.equal(env.lock.held, true);
+});
+
+test("the lock is released after success and after an error", () => {
+  const ok = setup();
+  ok.sync();
+  assert.equal(ok.lock.held, false);
+  const failing = setup({ mailQuota: 0 });
+  assert.throws(failing.sync);
+  assert.equal(failing.lock.held, false);
+});
+
+test("invoice listed twice by the API: one row, one email each", () => {
+  const env = setup({ invoices: [CORRECTION, CORRECTION, ORIGINAL] });
+  env.sync();
+  assert.equal(env.pula.length, 3);
+  assert.equal(env.calls.mails.length, 2);
+});
+
+test("out of time: saves what is ready, the next sync adds the rest", () => {
+  const invoices = ["n1", "n2", "n3"].map((id) => ({ ...ORIGINAL, id }));
+  const env = setup({ invoices, details: {}, msPerClockRead: 90 * 1000 });
+  env.sync();
+  assert.deepEqual(env.pula.slice(2).map((r) => r[8]), ["n1", "n2"]);
+  env.sync();
+  assert.deepEqual(env.pula.slice(2).map((r) => r[8]), ["n1", "n2", "n3"]);
+});
+
+test("correction marked as paid is not described as due", () => {
+  const env = setup({ details: { kor: parsed({ payment: { zaplacono: "1" } }) } });
+  env.sync();
+  assert.match(env.calls.mails[0].body, /oznaczył jako zapłacone/);
+  assert.doesNotMatch(env.calls.mails[0].body, /do zapłaty/);
+});
 
 test("quota hit while reading details: row left for the next sync", () => {
   const env = setup({ detailsError: "Bandwidth quota exceeded" });

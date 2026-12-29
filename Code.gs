@@ -12,6 +12,7 @@ var API_BASE_URL = "https://ksef.zhr.pl";
 var API_PAGE_SIZE = 100;
 var SYNC_INTERVAL_MINUTES = 30;
 var VALIDATION_MAX_ROWS = 1000;
+var SYNC_TIME_BUDGET_MS = 4 * 60 * 1000; // Apps Script kills a run after 6 minutes
 var CORRECTION_TYPES = ["KOR", "KOR_ZAL", "KOR_ROZ"];
 
 var SHEET_PULA = "Pula";
@@ -47,6 +48,21 @@ var HEADERS = [
 // ============================================================
 
 function syncInvoices() {
+  // two syncs at once would add the same invoices and email people twice
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(0)) {
+    SpreadsheetApp.getActiveSpreadsheet().toast("Synchronizacja już trwa. Spróbuj za kilka minut.", "Sync KSeF");
+    return;
+  }
+  try {
+    syncInvoicesLocked_();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function syncInvoicesLocked_() {
+  var startedAt = Date.now();
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var pula = getOrCreatePula(ss);
   var config = getConfig();
@@ -60,9 +76,15 @@ function syncInvoices() {
   var adminProblems = [];
   var assignedCorrections = [];
   var quotaHit = false;
+  var timeUp = false;
   for (var i = 0; i < invoices.length; i++) {
     var inv = invoices[i];
     if (existingIds[inv.id]) continue;
+    if (Date.now() - startedAt > SYNC_TIME_BUDGET_MS) {
+      timeUp = true;
+      break;
+    }
+    existingIds[inv.id] = true; // the API can list an invoice twice when pages shift
 
     var sellerName = inv.sellerName || "";
     var buyerName = inv.buyerName || "";
@@ -90,7 +112,7 @@ function syncInvoices() {
       var resolved = resolveCorrectionUnit_(details.daneFaKorygowanej || [], inv, invoices, unitsById);
       unitName = resolved.unitName;
       if (unitName) {
-        assignedCorrections.push({ unitName: unitName, pdfUrl: pdfDriveUrl, inv: inv, refs: details.daneFaKorygowanej });
+        assignedCorrections.push({ unitName: unitName, pdfUrl: pdfDriveUrl, inv: inv, refs: details.daneFaKorygowanej, payment: details.payment });
       } else {
         adminProblems.push(describeInvoice_(inv) + ", " + describeCorrectionAmount_(inv) + ". " + resolved.problem);
       }
@@ -113,19 +135,37 @@ function syncInvoices() {
     var startRow = pula.getLastRow() + 1;
     pula.getRange(startRow, 1, newRows.length, HEADERS.length).setValues(newRows);
 
-    formatNewRows(pula, startRow, newRows.length);
-    updateDropdowns(pula);
+    SpreadsheetApp.flush();
+
+    // the rows are saved and will not be synced again, so a cosmetic error must not stop the notifications
+    try {
+      formatNewRows(pula, startRow, newRows.length);
+      updateDropdowns(pula);
+    } catch (err) {
+      adminProblems.push("Nowe wiersze zapisano, ale bez pełnego formatowania lub list wyboru (" + err + ").");
+    }
   }
 
   // only after the rows are saved: a retried sync must not email people twice
   for (var c = 0; c < assignedCorrections.length; c++) {
-    adminProblems = adminProblems.concat(notifyAboutCorrection_(assignedCorrections[c]));
+    try {
+      adminProblems = adminProblems.concat(notifyAboutCorrection_(assignedCorrections[c]));
+    } catch (err) {
+      adminProblems.push(describeInvoice_(assignedCorrections[c].inv) + ". Przypisano do: " + assignedCorrections[c].unitName +
+                         ", ale powiadomienie przerwał błąd (" + err + "). Powiadom te osoby ręcznie.");
+    }
   }
 
   if (quotaHit) {
     SpreadsheetApp.getActiveSpreadsheet().toast(
       "Limit pasma Apps Script wyczerpany. Dodano " + newRows.length + " faktur. Reszta — po reset limitu (co 24h, o północy PT).",
       "Sync KSeF — limit",
+      10
+    );
+  } else if (timeUp) {
+    SpreadsheetApp.getActiveSpreadsheet().toast(
+      "Dodano " + newRows.length + " faktur. Reszta zostanie pobrana przy następnej synchronizacji.",
+      "Sync KSeF — limit czasu",
       10
     );
   } else if (newRows.length > 0) {
@@ -567,11 +607,12 @@ function describeCorrectionAmount_(inv) {
 function buildCorrectionEmail_(correction) {
   var inv = correction.inv;
   var amount = describeCorrectionAmount_(inv);
+  var paid = correction.payment && correction.payment.zaplacono === "1";
   var numbers = correction.refs.map(function(ref) { return ref.numer || ref.nrKsef; }).join(", ");
   return {
     subject: "Nowa faktura korygująca: " + (inv.invoiceNumber || inv.ksefNumber) + ", " + amount,
     body: "Nowa faktura korygująca dla Ciebie: " + describeInvoice_(inv) + ", korekta do " + numbers + ".\n\n" +
-          "Kwota: " + amount + (Number(inv.grossAmount) > 0 ? " - do zapłaty" : "") + "\n" +
+          "Kwota: " + amount + (Number(inv.grossAmount) > 0 ? (paid ? " - sprzedawca oznaczył jako zapłacone" : " - do zapłaty") : "") + "\n" +
           "Wydarzenie / Jednostka: " + correction.unitName + "\n" +
           "PDF: " + (correction.pdfUrl || "niedostępny, skontaktuj się z administratorem")
   };

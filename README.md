@@ -60,13 +60,14 @@ Klucz API, Tenant ID i ID folderu wpisujesz w ukrytych „właściwościach skry
 
 1. W edytorze Apps Script kliknij ikonę koła zębatego **Ustawienia projektu** w lewym pasku.
 2. Przewiń na sam dół do sekcji **Właściwości skryptu** i kliknij **Dodaj właściwość skryptu**.
-3. Dodaj trzy właściwości. Nazwę przepisz dokładnie tak jak w tabeli (wielkie litery, podkreślniki), a w wartości wklej swoje dane:
+3. Dodaj cztery właściwości. Nazwę przepisz dokładnie tak jak w tabeli (wielkie litery, podkreślniki), a w wartości wklej swoje dane:
 
    | Właściwość (nazwa) | Wartość |
    | --- | --- |
    | `ZHR_KSEF_API_KEY` | klucz API od administratora |
    | `ZHR_KSEF_TENANT_ID` | Tenant ID od administratora |
    | `ZHR_KSEF_DRIVE_FOLDER_ID` | ID folderu skopiowane w kroku 1 |
+   | `ZHR_KSEF_ADMIN_EMAIL` | adres osoby, która dostanie zgłoszenia o fakturach wymagających uwagi |
 
 4. Kliknij **Zapisz właściwości skryptu**.
 
@@ -80,7 +81,7 @@ Jednorazowa konfiguracja tworzy zakładki w arkuszu i ustawia automatyczne pobie
 2. Kliknij **KSeF → Jednorazowa konfiguracja**.
 3. Google poprosi o autoryzację. Kliknij **Kontynuuj** i wybierz konto do faktur.
 4. Może pojawić się ekran „Google nie zweryfikował tej aplikacji”. To normalne dla własnych skryptów: kliknij **Zaawansowane → Przejdź do KSeF ZHR (niebezpieczne)**.
-5. Zaznacz wszystkie zgody i kliknij **Zezwól**. Skrypt potrzebuje dostępu do arkusza, Dysku i połączeń z internetem.
+5. Zaznacz wszystkie zgody i kliknij **Zezwól**. Skrypt potrzebuje dostępu do arkusza, Dysku, połączeń z internetem i wysyłania maili.
 6. Jeśli po autoryzacji nic się nie dzieje, kliknij **KSeF → Jednorazowa konfiguracja** jeszcze raz.
 7. Pojawi się okno „Setup zakończony”. W arkuszu są teraz zakładki **Pula**, **Konfiguracja** i **Uprawnienia**.
 
@@ -107,6 +108,8 @@ Potem, przy każdej nowej fakturze:
 2. W kolumnie **Wydarzenie / Jednostka** wybierz z listy, do kogo należy faktura.
 3. Skrypt od razu udostępni PDF wszystkim adresom przypisanym do tej jednostki; dostaną maila od Google. Jeśli udostępnianie nie zadziała, zaloguj się na konto do faktur i użyj **KSeF → Udostępnij oznaczone faktury**.
 
+Faktury korygujące przypisują się same do jednostki faktury, którą korygują, a osoby z **Uprawnień** dostają osobnego maila z kwotą. Jeśli jednostki nie da się ustalić, pole zostaje puste, a administrator (`ZHR_KSEF_ADMIN_EMAIL`) dostaje maila.
+
 Czego nie robić:
 
 - Nie usuwaj ukrytej kolumny **ID (nie usuwać)** — po niej skrypt rozpoznaje, które faktury już pobrał.
@@ -125,6 +128,7 @@ Większość problemów to literówka we właściwościach skryptu albo brak us�
 | „Błąd API: 404” lub błąd połączenia | Sprawdź Tenant ID (krok 3). Jeśli jest poprawny, zgłoś problem administratorowi. |
 | „Brak konfiguracji folderu docelowego” | Dodaj właściwość `ZHR_KSEF_DRIVE_FOLDER_ID` (krok 3). |
 | „Nie mogę otworzyć folderu o ID…” | ID folderu jest błędne albo nie masz do niego dostępu. Skopiuj je ponownie z paska adresu. |
+| „Faktury zapisano, ale brak adresu administratora” | Dodaj właściwość `ZHR_KSEF_ADMIN_EMAIL` (krok 3). Treść błędu wymienia faktury, które trzeba sprawdzić ręcznie. |
 | „Limit pasma Apps Script wyczerpany” | Nic nie rób. Google ogranicza dzienny transfer; reszta faktur pobierze się sama następnego dnia. |
 | W kolumnie PDF jest kreska „—” | PDF nie był jeszcze gotowy w serwisie. Zgłoś numer faktury administratorowi. |
 | Wybór jednostki nie udostępnia PDF | Na koncie do faktur kliknij **KSeF → Zainstaluj trigger onEdit**, potem **KSeF → Diagnostyka**. Sprawdź, czy jednostka ma adresy w **Uprawnieniach**. |

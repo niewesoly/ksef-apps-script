@@ -13,7 +13,7 @@
   > Wydarzenie / Jednostka: Obóz Alfa
   > PDF: (link do pliku)
 
-- Email mówi, czy to **dopłata**, **zwrot / pomniejszenie**, czy korekta bez zmiany kwoty. Termin i numer konta są w PDF.
+- Email mówi, czy to **dopłata**, **zwrot / pomniejszenie**, czy korekta bez zmiany kwoty. Jeśli sprzedawca oznaczył dopłatę jako zapłaconą, email to zaznacza. Termin i numer konta są w PDF.
 - Jeśli nie da się ustalić jednostki (na przykład faktury pierwotnej nie ma w Puli albo nie ma ona jednostki), pole zostaje puste, a administrator dostaje email.
 - Zwykłe faktury i ręczne przypisywanie działają jak dotąd: powiadomienie wysyła Dysk Google.
 
@@ -21,6 +21,8 @@
 
 - Działa to tylko dla korekt pobranych po wdrożeniu. Korekty, które już są w Puli bez jednostki, trzeba przypisać ręcznie. Wtedy przychodzi zwykłe powiadomienie z Dysku.
 - Google ogranicza liczbę odbiorców emaili ze skryptu: **100 na dobę** dla zwykłego konta Gmail, **1500 na dobę** dla Google Workspace. Limit jest wspólny dla wszystkich skryptów danego konta. Gdy się skończy, administrator dostaje listę osób, do których email nie doszedł. Skrypt nie wysyła ich ponownie, więc trzeba je powiadomić ręcznie.
+- Jeśli korekta koryguje inną korektę pobraną w tej samej synchronizacji albo szczegółów faktury nie udało się odczytać, jednostkę trzeba wybrać ręcznie. Administrator dostaje o tym email.
+- Jeśli Google przerwie skrypt w trakcie wysyłania, korekta może mieć jednostkę, mimo że email nie wyszedł. To rzadkie, a taki przerwany przebieg widać w Apps Script → Wykonania.
 - Osobie bez konta Google Dysk może odmówić cichego udostępnienia pliku. Dostanie ona email, a administrator informację, że plik trzeba udostępnić ręcznie.
 
 ## Dla CEO: wdrożenie
